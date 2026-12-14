@@ -119,6 +119,26 @@ export async function renameVoiceChannel(
 }
 
 /**
+ * Rename with the rename cooldown held: the cooldown starts before the request (so a rate-limited
+ * rename can't be retried immediately) but is released if Discord rejects the rename outright
+ * (invalid/blocked name, missing permission), so the user can retry with a valid name.
+ */
+export async function renameWithCooldown(
+    voiceChannel: VoiceChannel,
+    name: string,
+    locale: SupportedLocale
+): Promise<"done" | "queued"> {
+    const cdKey = `setVoiceName:${voiceChannel.id}`;
+    await setCooldown(cdKey, VOICE_RENAME_COOLDOWN_SEC);
+    try {
+        return await renameVoiceChannel(voiceChannel, name, locale);
+    } catch (error) {
+        await redis.deleteKey(cdKey).catch(() => 0);
+        throw error;
+    }
+}
+
+/**
  * Build the control panel embed showing owner and status.
  */
 export async function buildPanelEmbed(

@@ -280,5 +280,5 @@ NPC merchant pricing and mechanics — heal amount calculation, buff assignment,
 
 - **Button ownership**: dungeon button IDs are fixed, so every solo handler (attack, skills, ultimate, defend, run, continue, leave, heal, buff, exchange) first rejects clicks on a message that isn't the clicker's current run (`isForeignRunMessage`: `message.interactionMetadata.user` and `runState.messageId`) with `dungeon.not_your_run` — before any state changes.
 - **Per-user lock**: `dungeon_lock:{userId}` (`setKeyNX`, 3s) wraps combat actions and also Continue, Leave, Buff and Exchange, so double-clicks can't resolve two encounters or buy twice. `/dungeon solo` has a 10s start lock.
-- **Timeouts**: when the 60s idle timer fires and the combat/merchant key is missing, it is still treated as a timeout for the current encounter: buttons are removed and Continue/Leave (or the end state) shown, so a run is never stuck for 15 minutes.
+- **Timeouts**: the combat/merchant key outlives the 60s idle timer (TTL = timer + 30s), so when the timer fires it ends the encounter (buttons removed, Continue/Leave or the end state shown). If the key is already gone or belongs to a newer encounter, another handler has resolved it and the timer does nothing, so it never overwrites that handler's message.
 

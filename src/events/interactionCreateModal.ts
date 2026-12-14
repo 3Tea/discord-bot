@@ -4,7 +4,7 @@ import redis from "../connector/redis";
 import { enforceBlocklist } from "../util/blocklist/enforce";
 import { BUTTON_ID } from "../util/config/button";
 import { FOOTER } from "../util/config";
-import { renameVoiceChannel, setCooldown, updatePanel, VOICE_RENAME_COOLDOWN_SEC } from "../util/voice/helpers";
+import { renameWithCooldown, setCooldown, updatePanel } from "../util/voice/helpers";
 import type { SupportedLocale } from "../util/i18n/index";
 import { resolveLocale } from "../util/i18n/locale";
 import { t } from "../util/i18n/t";
@@ -39,9 +39,8 @@ async function handleRename(
     locale: SupportedLocale
 ): Promise<void> {
     const name = interaction.fields.getTextInputValue("voice_name_input");
-    // Start the cooldown before the request so a rate-limited rename can't be retried immediately
-    await setCooldown(`setVoiceName:${voiceChannel.id}`, VOICE_RENAME_COOLDOWN_SEC);
-    const outcome = await renameVoiceChannel(voiceChannel, name, locale);
+    // Cooldown starts before the request; released if Discord rejects the rename outright
+    const outcome = await renameWithCooldown(voiceChannel, name, locale);
 
     if (outcome === "done") await updatePanel(voiceChannel, locale);
     const key = outcome === "done" ? "voice.renamed" : "voice.rename_queued";

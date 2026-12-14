@@ -128,7 +128,7 @@ Handled in `src/events/interactionCreateModal.ts`:
 
 | Modal customId | Input field | Action | Cooldown |
 |---------------|-------------|--------|----------|
-| `voice_modal_rename` | `voice_name_input` (Short, max 50) | deferReply (ephemeral) -> `renameVoiceChannel` (waits ≤4s; replies `voice.rename_queued` if Discord is rate-limiting, panel refreshes when it lands) -> updatePanel | `setVoiceName:{channelId}` 310s |
+| `voice_modal_rename` | `voice_name_input` (Short, max 50) | deferReply (ephemeral) -> `renameWithCooldown` -> `renameVoiceChannel` (waits ≤4s; replies `voice.rename_queued` if Discord is rate-limiting, panel refreshes when it lands) -> updatePanel | `setVoiceName:{channelId}` 310s |
 | `voice_modal_limit` | `voice_limit_input` (Short, max 2 chars) | Parse int, validate 0-99 -> setUserLimit -> updatePanel -> ephemeral reply | `setUserLimit:{channelId}` 120s |
 
 ## Channel States
@@ -221,7 +221,7 @@ All voice state is stored in Redis. No MongoDB models are used for voice channel
 | `cd:block:{channelId}` | `1` | 5s | Cooldown for block action |
 | `cd:kick:{channelId}` | `1` | 10s | Cooldown for kick action |
 | `cd:transfer:{channelId}` | `1` | 5s | Cooldown for transfer action |
-| `setVoiceName:{channelId}` | `1` | 310s (`VOICE_RENAME_COOLDOWN_SEC`) | Cooldown for rename (slash + modal), set before the request |
+| `setVoiceName:{channelId}` | `1` | 310s (`VOICE_RENAME_COOLDOWN_SEC`) | Cooldown for rename (slash + modal) via `renameWithCooldown()`: set before the request, released if Discord rejects the name |
 | `setUserLimit:{channelId}` | `1` | 120s | Cooldown for user limit (slash + modal) |
 
 ### Cleanup

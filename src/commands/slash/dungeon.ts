@@ -536,9 +536,10 @@ export function scheduleCombatTimeout(
         combatTimers.delete(userId);
         try {
             const active = await redis.getJson<RpgCombatState>(combatKey);
-            // A different encounterId means a newer turn superseded this timer. A missing key means
-            // the state expired — every normal transition cancels the timer, so treat it as a timeout.
-            if (active && active.encounterId !== encounterId) return;
+            // The key outlives this timer (TTL = timeout + 30s), so a missing key means an action already
+            // consumed the encounter and a different encounterId means a newer turn superseded it: either
+            // way that handler owns the message, so don't overwrite it with a timeout.
+            if (!active || active.encounterId !== encounterId) return;
             await redis.deleteKey(combatKey);
 
             const runState = await redis.getJson<DungeonRunState>(runKey);
@@ -587,8 +588,9 @@ export function scheduleMerchantTimeout(
         merchantTimers.delete(userId);
         try {
             const active = await redis.getJson<MerchantState>(merchantKey);
-            // Purchases delete the merchant key and cancel this timer; a missing key here means expiry.
-            if (active && active.encounterId !== encounterId) return;
+            // Purchases/leaving delete the merchant key (which outlives this timer): a missing or newer
+            // state means another handler already resolved the encounter.
+            if (!active || active.encounterId !== encounterId) return;
             await redis.deleteKey(merchantKey);
 
             const runState = await redis.getJson<DungeonRunState>(runKey);

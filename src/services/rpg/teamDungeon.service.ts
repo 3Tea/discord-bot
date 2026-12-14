@@ -231,12 +231,12 @@ function getMpCost(action: string, advancedClass: AdvancedClassType | null): num
 
 /** Returns null when the leader is already in a party (concurrent /dungeon team calls). */
 async function createParty(leaderId: string, channelId: string, locale: string): Promise<TeamPartyState | null> {
+    // Load everything that can throw before claiming the slot, so a failure can't leave it held
     const leader = await loadMemberFromCharacter(leaderId);
+    const leaderChar = await CharacterService.requireCharacter(leaderId);
     const partyId = randomBytes(8).toString("hex");
 
     if (!(await claimActivePartySlot(leaderId, partyId))) return null;
-
-    const leaderChar = await CharacterService.requireCharacter(leaderId);
 
     const state: TeamPartyState = {
         partyId,

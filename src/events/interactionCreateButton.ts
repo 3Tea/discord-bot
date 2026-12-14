@@ -6,27 +6,27 @@ import { resolveLocale } from "../util/i18n/locale";
 import { t } from "../util/i18n/t";
 import { logger } from "../util/log/logger.mixed";
 
-// Unregistered button IDs belong to message component collectors. If nothing has acknowledged the
-// click by then, no live collector owns it (bot restarted, collector ended, or the click came from
-// someone the collector filters out), so tell the user instead of letting Discord show
-// "This interaction failed". Kept below Discord's 3s acknowledgement deadline.
-const UNHANDLED_ACK_GRACE_MS = 2_500;
+// Unregistered button IDs belong to message component collectors. Every collector in this codebase
+// lives at most a few minutes (30–120s) and edits its message on each collected click, so a message
+// with no activity for this long cannot have a live collector: its buttons are dead (bot restarted or
+// collector ended). Only then answer, immediately, instead of letting Discord show "This interaction
+// failed". Recent messages are left alone so we never race a live collector's own acknowledgement.
+const COLLECTOR_QUIET_MS = 10 * 60_000;
 
-function scheduleUnhandledFallback(interaction: ButtonInteraction): void {
-    setTimeout(() => {
-        if (interaction.replied || interaction.deferred) return;
-        resolveLocale(interaction)
-            .catch(() => "en" as const)
-            .then((locale) =>
-                interaction.reply({
-                    content: t(locale, "common.interaction_expired"),
-                    flags: MessageFlags.Ephemeral,
-                })
-            )
-            .catch(() => {
-                // A collector acknowledged it at the last moment, or the token expired — nothing to do
-            });
-    }, UNHANDLED_ACK_GRACE_MS);
+function hasRecentActivity(interaction: ButtonInteraction): boolean {
+    const { createdTimestamp, editedTimestamp } = interaction.message;
+    const lastActivity = Math.max(createdTimestamp, editedTimestamp ?? 0);
+    return Date.now() - lastActivity < COLLECTOR_QUIET_MS;
+}
+
+async function replyExpired(interaction: ButtonInteraction): Promise<void> {
+    if (hasRecentActivity(interaction)) return;
+    const locale = await resolveLocale(interaction).catch(() => "en" as const);
+    await interaction
+        .reply({ content: t(locale, "common.interaction_expired"), flags: MessageFlags.Ephemeral })
+        .catch(() => {
+            // Acknowledged elsewhere or the token expired — nothing to do
+        });
 }
 
 /** Report a handler failure privately. After deferUpdate(), editReply() would overwrite the public message. */
@@ -55,7 +55,7 @@ export default {
 
         if (!button) {
             // Unregistered buttons are handled by message component collectors
-            scheduleUnhandledFallback(interaction);
+            await replyExpired(interaction);
             return;
         }
 

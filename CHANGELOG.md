@@ -15,7 +15,7 @@ All notable changes to this project are documented in this file. The format is b
 - **`/economy admin reverse`** works again and can't reverse the same transaction twice. Negative `add-coin`/`add-gem` can't push a balance below 0. Failed reset/rollback/bulk operations show a real error (and the snapshot ID) instead of "timed out".
 - **Dungeon** — idle combat/merchant timeouts fire again (runs were stuck for 15 min); clicking someone else's dungeon buttons no longer drives your own run on their message; double-clicks on Continue/Buff/Exchange are ignored.
 - **Team dungeon & PvP** — concurrent joins no longer drop members; errors mid-run/mid-match always clean up, so players aren't locked out for 10–30 min.
-- **Voice rename** respects Discord's 2-renames-per-10-min limit (310s cooldown, queued renames apply automatically).
+- **Voice rename** respects Discord's 2-renames-per-10-min limit (310s cooldown, queued renames apply automatically); a name Discord rejects no longer burns the cooldown.
 - **Button errors** are shown privately instead of overwriting public messages (e.g. a confession); expired buttons answer instead of "This interaction failed".
 - **`/settings notifications toggle`** no longer errors. `/guild ranking` server mode, `/economy bulk` and `/trans` with long input no longer hang or fail.
 
