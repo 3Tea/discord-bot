@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Discord bot "3AT - Endless Paradox" (v5.8.0) built with TypeScript, Discord.js v14, Mongoose, ioredis.
+Discord bot "3AT - Endless Paradox" (v5.11.0) built with TypeScript, Discord.js v14, Mongoose, ioredis.
 Runs on Node.js >= 24 via Gateway (WebSocket). Uses slash commands exclusively.
 
 ## Quick Reference
@@ -12,7 +12,13 @@ npm run start:dev    # Dev with hot reload (ts-node + nodemon)
 npm run build        # Compile TypeScript to dist/
 npm run build:start  # Clean build + run
 npm start            # Run compiled dist/bin/www.js
+npm run typecheck    # tsc --noEmit
+npm run lint         # ESLint (flat config: eslint.config.mjs)
+npm run format       # Prettier write (format:check in CI)
+npm run check:locales # Validate all 15 locale files against en.json
 ```
+
+CI (`.github/workflows/ci.yml`) runs typecheck, lint, format:check, check:locales and build on every PR to `main`/`develop`.
 
 ```bash
 docker build -t 3at-discord-bot .
@@ -293,6 +299,12 @@ export default {
 
 Current: `Guilds`, `GuildMessages`, `GuildVoiceStates`, `GuildMessageReactions`. Add intents in `src/client.ts` if needed. Privileged intents (`MessageContent`, `GuildMembers`, `GuildPresences`) require Developer Portal approval.
 
+- `GuildMembers` is opt-in via `ENABLE_GUILD_MEMBERS_INTENT=true` (`GUILD_MEMBERS_INTENT` in config). Only enable it after turning on "Server Members Intent" in the Developer Portal, or login fails with "Used disallowed intents". Without it: welcome/goodbye/boost/milestone notifications never fire (`/settings` shows a warning), `/economy bulk` targets users with a `UserEconomy` record (role filter refused), and `/guild ranking` "server" mode uses MemberXP/UserEconomy user IDs. Never call `guild.members.fetch()` (full list) unless the flag is on — it hangs 120s without the intent.
+
+### Mentions
+
+The client defaults to `allowedMentions: { parse: ["users"] }`: bot output never pings `@everyone`/`@here` or roles unless a call site opts in (the audit alert role does). For replies that echo user-controlled text (voice names, confessions) pass `allowedMentions: { parse: [] }`.
+
 ## TypeScript v5 Rules
 
 ### Strict Mode (enabled)
@@ -346,6 +358,7 @@ Current: `Guilds`, `GuildMessages`, `GuildVoiceStates`, `GuildMessageReactions`.
 
 ### Linting
 
+- ESLint 10 flat config (`eslint.config.mjs`, typescript-eslint recommended + quality rules). Formatting is Prettier's job — don't add stylistic ESLint rules. `npm run lint` must report 0 errors (CI).
 - SonarQube rule `S3776`: max cognitive complexity 15 per function. Extract helpers to reduce branching.
 
 ### Enums & Constants
@@ -375,12 +388,16 @@ Current: `Guilds`, `GuildMessages`, `GuildVoiceStates`, `GuildMessageReactions`.
 - **Reply utility**: Use `Reply.embed()` / `Reply.embedButtons()` / `Reply.embedEdit()` — auto-adds footer
 - **Config**: All env vars in `src/util/config/index.ts` — never read `process.env` directly in commands
 - **Redis caching**: Use `redis.setJson(key, value, ttlSeconds)` / `redis.getJson(key)` — default TTL 120s
-- **Rate limiting**: Use `redis.ttlKey(key)` to check cooldown before action
+- **Rate limiting / cooldowns**: Claim the cooldown atomically BEFORE paying out: `if (!(await redis.setKeyNX(cdKey, "1", ttl))) { const remaining = await redis.ttlKey(cdKey); ... }`. Release it with `redis.deleteKey(cdKey)` only if the command aborts before any payout. Never check `ttlKey` and set the cooldown after the reward — concurrent invocations all pass the check
+- **One-time claims (rewards, quests, reversals)**: Make the guarded write the gate — `findOneAndUpdate({ ..., claimed: false }, { $set: { claimed: true } })` / conditional `$pull` / `$gte`-guarded `$inc` — and pay only when it matched (`modifiedCount === 1` or a returned doc). Never read a flag, pay, then write the flag
 - **Logging**: Use `logger` from `src/util/log/logger.mixed.ts` for structured logging
 - **i18n**: All user-facing strings must use `t(locale, "key")` — see i18n section below
 - **Freeze check**: New economy commands must call `EconomyAdminService.isFrozen(userId, guildId)` after `resolveLocale()` — return early with `t(locale, "common.frozen")` if frozen
 - **Economy log**: Use fire-and-forget `EconomyLogService.shouldLog(...).then(...).catch(() => {})` — never await, never block user response
-- **Inline confirmations**: Use `reply.awaitMessageComponent({ filter, time: 30_000 })` for one-time confirm/cancel flows — do not create separate button handler files for these
+- **Inline confirmations**: Use `reply.awaitMessageComponent({ filter, time: 30_000 })` for one-time confirm/cancel flows — do not create separate button handler files for these. Keep the wait's try/catch (timeout message) separate from the operation's (real error), and `deferUpdate()` the confirm click before DB work
+- **Component errors**: After `deferUpdate()`, report errors with `followUp({ flags: MessageFlags.Ephemeral })` — `editReply()` would overwrite the public message. Unregistered button IDs not acknowledged within 2.5s get an ephemeral "interaction expired" reply from the dispatcher, so collector handlers must acknowledge promptly
+- **Blocklist in collectors**: The dispatchers enforce the blocklist, but collectors still receive clicks — check `isUserBlockedQuick(userId)` (`src/util/blocklist/enforce.ts`) before letting a user join/accept via a collector
+- **Admin commands**: Re-check permissions inside `execute` (`interaction.memberPermissions?.has(...)`) — `setDefaultMemberPermissions` is only a default that server admins can override
 - **Config-driven features**: Define features as typed arrays with condition functions (see `achievement.config.ts`). Service iterates config, no command changes needed to add entries
 
 ### Do NOT
@@ -389,7 +406,6 @@ Current: `Guilds`, `GuildMessages`, `GuildVoiceStates`, `GuildMessageReactions`.
 - Add `require()` calls — use ES `import` syntax
 - Use `CommandInteraction` — always use `ChatInputCommandInteraction`
 - Register commands manually — loader handles auto-discovery
-- Deploy commands on every startup unnecessarily — it's rate-limited
 - Attempt to run tests — no test framework is configured (no jest/vitest/mocha)
 - Use `nanoid` — not installed. For random IDs use `import { randomBytes } from "node:crypto"`
 - Use `insertMany` for idempotent operations — use `bulkWrite` with `updateOne` + `$setOnInsert` + `upsert: true` to avoid duplicates and check `upsertedIds` for actually-new documents
@@ -398,6 +414,7 @@ Current: `Guilds`, `GuildMessages`, `GuildVoiceStates`, `GuildMessageReactions`.
 
 - **Development** (`NODE_ENV=development`): Deploys to `GUILD_ID` — instant update
 - **Production**: Deploys globally — takes up to 1 hour for Discord cache
+- Deploy is skipped when the sha256 of the command payload matches the Redis key `deploy:commands:{appId}:{global|guild:id}`. Set `FORCE_DEPLOY_COMMANDS=true` to force a PUT
 
 ## i18n (Internationalization)
 
@@ -571,9 +588,10 @@ Shared handler pattern: `mangaCommand(source)` in `src/util/manga/handler.ts` ge
 ### Redis (ioredis)
 
 - Singleton: `import redis from "../connector/redis"`
-- Methods: `setJson`, `getJson`, `deleteKey`, `ttlKey`, `flushdb`
-- `setKeyNX(key, value, ttl)` — atomic set-if-not-exists (uses `SET NX EX`), returns `boolean`
-- No native `incr` — for counters use `getJson`/`setJson`: `const n = await redis.getJson(key) as number | null; await redis.setJson(key, (n ?? 0) + 1, ttl);`
+- Methods: `setJson`, `getJson`, `setKey`, `getKey`, `deleteKey`, `ttlKey`, `flushdb`
+- `setKeyNX(key, value, ttl)` — atomic set-if-not-exists (uses `SET NX EX`), returns `boolean`. Fails closed (returns `false`) if Redis is connected but the call errors; uses the in-memory fallback only when Redis is not connected
+- Counters: `incrKey(key, ttl?)` (INCR) and `incrByKey(key, amount, ttl)` (INCRBY) — atomic; don't use `getJson`/`setJson` read-modify-write for counters
+- Reconnects forever with capped backoff (max 5s); while disconnected every method falls back to the in-memory `NodeCache`
 - Used for: image cache (10min TTL), voice channel ownership (12hr TTL), rate limiting (120s default), locale preferences (30-day TTL), XP anti-spam cooldowns, manga free-use counter (UTC-midnight TTL), premium status cache (5min TTL)
 
 ## Environment
@@ -588,6 +606,11 @@ All variables documented in `.env.example`. Critical ones:
 | `NODE_ENV` | Yes | `development` or `production` |
 | `DB_URL` | Yes | MongoDB connection string |
 | `REDIS_URL` | No | Redis connection string (fallback: in-memory cache) |
+| `DEV_USER_ID` | Dev tools | Owner of dev-only commands (`/audit`, `/blocklist`, `/commandlog`, `/adventure dev-reset`) |
+| `ENABLE_GUILD_MEMBERS_INTENT` | No | `true` only after enabling "Server Members Intent" in the Developer Portal (default `false`) |
+| `FORCE_DEPLOY_COMMANDS` | No | `true` re-deploys slash commands even if the payload hash is unchanged |
+
+Startup awaits MongoDB (`connectMongo()`) before login and exits 1 if it can't connect (pm2 restarts). `unhandledRejection` is logged; `uncaughtException` triggers graceful shutdown + exit 1. Shutdown force-exits after 10s.
 
 ## Feature Documentation
 
