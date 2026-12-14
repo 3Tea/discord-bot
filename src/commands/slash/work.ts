@@ -40,6 +40,26 @@ async function getWorkConfig(guildId: string): Promise<IGuildWorkConfig> {
     return config;
 }
 
+async function replyCooldown(
+    interaction: ChatInputCommandInteraction,
+    locale: SupportedLocale,
+    remaining: number,
+    cooldownMs: number
+): Promise<unknown> {
+    let description = t(locale, "work.cooldown", { time: WorkService.formatCooldown(remaining) });
+    const isFreeTier = cooldownMs === TIER_CONFIG.free.workCooldownMs;
+    if (isFreeTier) {
+        const reduced = WorkService.formatCooldown(TIER_CONFIG.star.workCooldownMs / 1000);
+        description += `\n${t(locale, "premium.cooldown_hint", { reduced })}`;
+    }
+    const embed = new EmbedBuilder().setDescription(description).setColor(0xed4245);
+    if (isFreeTier) {
+        const row = new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(buildPremiumButton(locale));
+        return Reply.embedEditComponents(interaction, embed, [row]);
+    }
+    return Reply.embedEdit(interaction, embed);
+}
+
 export default {
     data: new SlashCommandBuilder()
         .setName("work")
@@ -74,35 +94,26 @@ export default {
                 return Reply.embedEdit(interaction, embed);
             }
 
-            // Check cooldown
+            // Claim the cooldown atomically BEFORE paying — concurrent /work calls race on SET NX
+            // and only the winner gets paid (premium tier determines duration).
             const cdKey = `work_cd:${guildId}:${userId}`;
-            const remaining = await redis.ttlKey(cdKey);
-            if (remaining > 0) {
-                let description = t(locale, "work.cooldown", { time: WorkService.formatCooldown(remaining) });
-                const isFreeTier = tierConfig.workCooldownMs === TIER_CONFIG.free.workCooldownMs;
-                if (isFreeTier) {
-                    const reduced = WorkService.formatCooldown(TIER_CONFIG.star.workCooldownMs / 1000);
-                    description += `\n${t(locale, "premium.cooldown_hint", { reduced })}`;
-                }
-                const embed = new EmbedBuilder().setDescription(description).setColor(0xed4245);
-                if (isFreeTier) {
-                    const row = new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(
-                        buildPremiumButton(locale)
-                    );
-                    return Reply.embedEditComponents(interaction, embed, [row]);
-                }
-                return Reply.embedEdit(interaction, embed);
+            const acquired = await redis.setKeyNX(cdKey, "1", Math.ceil(tierConfig.workCooldownMs / 1000));
+            if (!acquired) {
+                const remaining = Math.max(await redis.ttlKey(cdKey), 1);
+                return replyCooldown(interaction, locale, remaining, tierConfig.workCooldownMs);
             }
 
             // Roll reward
             const reward = WorkService.rollWorkReward(config.workMinReward, config.workMaxReward);
             const textIndex = WorkService.rollWorkText();
 
-            // Pay out
-            await CurrencyService.addCoin(userId, guildId, reward, "work", { reward });
-
-            // Set cooldown (premium tier determines duration)
-            await redis.setJson(cdKey, 1, Math.ceil(tierConfig.workCooldownMs / 1000));
+            // Pay out — release the cooldown if the payout itself fails so the user can retry
+            try {
+                await CurrencyService.addCoin(userId, guildId, reward, "work", { reward });
+            } catch (error) {
+                await redis.deleteKey(cdKey).catch(() => 0);
+                throw error;
+            }
 
             const gotStar = await tryStarDrop(userId, 0.04, "work");
 
