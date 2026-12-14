@@ -147,27 +147,50 @@ async function grantUnlockRewards(userId: string, guildId: string, def: Achievem
         achievementName: def.nameKey,
     };
     const starAmount = def.reward.star ?? 0;
-    let payStar = false;
-    try {
-        payStar = starAmount > 0 && (await claimGlobalStarReward(userId, guildId, def.id));
 
-        const rewardPromises: Promise<unknown>[] = [];
-        if (def.reward.coin && def.reward.coin > 0) {
-            rewardPromises.push(CurrencyService.addCoin(userId, guildId, def.reward.coin, "achievement_reward", meta));
+    // Claim the global star marker on its own so a failure here (transient error, or E11000 from
+    // two servers unlocking at once) only skips the stars — never the per-guild coin/gem reward.
+    let payStar = false;
+    if (starAmount > 0) {
+        try {
+            payStar = await claimGlobalStarReward(userId, guildId, def.id);
+        } catch (error) {
+            logReward("star claim", def.id, userId, error);
         }
-        if (def.reward.gem && def.reward.gem > 0) {
-            rewardPromises.push(CurrencyService.addGem(userId, guildId, def.reward.gem, "achievement_reward", meta));
+    }
+
+    // Each reward is paid independently: one failing never cancels the others
+    const payments: Array<[string, Promise<unknown>]> = [];
+    if (def.reward.coin && def.reward.coin > 0) {
+        payments.push(["coin", CurrencyService.addCoin(userId, guildId, def.reward.coin, "achievement_reward", meta)]);
+    }
+    if (def.reward.gem && def.reward.gem > 0) {
+        payments.push(["gem", CurrencyService.addGem(userId, guildId, def.reward.gem, "achievement_reward", meta)]);
+    }
+    if (payStar) {
+        payments.push(["star", WalletService.addStar(userId, starAmount, "achievement_reward", meta)]);
+    }
+
+    const results = await Promise.allSettled(payments.map(([, payment]) => payment));
+    for (const [index, result] of results.entries()) {
+        if (result.status === "fulfilled") continue;
+        const kind = payments[index]?.[0] ?? "reward";
+        logReward(kind, def.id, userId, result.reason);
+        if (kind === "star") {
+            // Stars weren't paid: release the marker so a later unlock in any server can pay them
+            payStar = false;
+            await UserAchievementModel.deleteOne({ userId, guildId: GLOBAL_GUILD_ID, achievementId: def.id }).catch(
+                () => {}
+            );
         }
-        if (payStar) {
-            rewardPromises.push(WalletService.addStar(userId, starAmount, "achievement_reward", meta));
-        }
-        await Promise.all(rewardPromises);
-    } catch (error) {
-        const message = error instanceof Error ? error.message : "Unknown error";
-        logger.error(`Achievement reward payment failed for ${def.id} (user=${userId}): ${message}`);
     }
 
     return starAmount > 0 && !payStar ? { ...def, reward: { ...def.reward, star: undefined } } : def;
+}
+
+function logReward(kind: string, achievementId: string, userId: string, error: unknown): void {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    logger.error(`Achievement ${kind} payment failed for ${achievementId} (user=${userId}): ${message}`);
 }
 
 // ── 2. checkAndUnlock ────────────────────────────────────────────────────────

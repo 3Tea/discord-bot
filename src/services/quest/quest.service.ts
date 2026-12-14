@@ -129,45 +129,80 @@ async function completeQuest(
 }
 
 function findOpenQuest(quests: IQuestProgress[], trigger: string): IQuestProgress | undefined {
-    return quests.find((q) => {
-        if (q.completed || q.progress >= q.target) return false;
-        const template = getQuestTemplate(q.questId);
-        return template ? template.triggers.includes(trigger) : false;
-    });
+    return quests.find((q) => !q.completed && q.progress < q.target && questMatchesTrigger(q, trigger));
+}
+
+function questMatchesTrigger(q: IQuestProgress, trigger: string): boolean {
+    const template = getQuestTemplate(q.questId);
+    return template ? template.triggers.includes(trigger) : false;
+}
+
+/**
+ * A quest can reach its target without being flipped to completed if a previous completion
+ * failed mid-way (DB blip, restart). Finish it on the next matching event; the guarded flip in
+ * completeQuest still guarantees the coin reward is paid at most once.
+ */
+async function recoverFilledQuest(
+    userId: string,
+    guildId: string,
+    date: string,
+    quests: IQuestProgress[],
+    trigger: string
+): Promise<TrackResult["questCompleted"]> {
+    const filled = quests.find((q) => !q.completed && q.progress >= q.target && questMatchesTrigger(q, trigger));
+    return filled ? completeQuest(userId, guildId, date, filled) : undefined;
+}
+
+/**
+ * Advance one open quest for this trigger. Retries once with a fresh read if a concurrent call
+ * filled the quest we targeted, so the event can still count toward another quest.
+ */
+async function advanceOpenQuest(
+    userId: string,
+    date: string,
+    initial: IQuestProgress[],
+    trigger: string
+): Promise<{ quests: IQuestProgress[]; questId: string } | null> {
+    let quests = initial;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const open = findOpenQuest(quests, trigger);
+        if (!open) return null;
+        const updated = await incrementQuest(userId, date, open);
+        if (updated) return { quests: updated, questId: open.questId };
+        const fresh = await UserQuestModel.findOne({ userId, date }).lean();
+        if (!fresh) return null;
+        quests = fresh.quests;
+    }
+    return null;
 }
 
 async function trackProgress(userId: string, guildId: string, trigger: string): Promise<TrackResult | null> {
     const doc = await getOrCreateToday(userId);
     const date = getTodayDateKey();
 
-    // Retry once with a fresh read if a concurrent call filled the quest we targeted,
-    // so the event can still count toward another quest with the same trigger.
-    let quests: IQuestProgress[] = doc.quests;
-    let updatedQuests: IQuestProgress[] | null = null;
-    let advanced: IQuestProgress | undefined;
-    for (let attempt = 0; attempt < 2 && !updatedQuests; attempt++) {
-        advanced = findOpenQuest(quests, trigger);
-        if (!advanced) return null;
-        updatedQuests = await incrementQuest(userId, date, advanced);
-        if (!updatedQuests) {
-            const fresh = await UserQuestModel.findOne({ userId, date }).lean();
-            if (!fresh) return null;
-            quests = fresh.quests;
+    const recovered = await recoverFilledQuest(userId, guildId, date, doc.quests, trigger);
+    const advanced = await advanceOpenQuest(userId, date, doc.quests, trigger);
+
+    let questCompleted = recovered;
+    let quests: IQuestProgress[];
+    if (advanced) {
+        quests = advanced.quests;
+        const entry = quests.find((q) => q.questId === advanced.questId);
+        if (entry && entry.progress >= entry.target && !entry.completed) {
+            const completed = await completeQuest(userId, guildId, date, entry);
+            if (completed) entry.completed = true;
+            questCompleted = completed ?? questCompleted;
         }
-    }
-    if (!updatedQuests || !advanced) return null;
-
-    const questId = advanced.questId;
-    const entry = updatedQuests.find((q) => q.questId === questId);
-    let questCompleted: TrackResult["questCompleted"];
-    if (entry && entry.progress >= entry.target && !entry.completed) {
-        questCompleted = await completeQuest(userId, guildId, date, entry);
-        if (questCompleted) entry.completed = true;
+    } else if (recovered) {
+        const fresh = await UserQuestModel.findOne({ userId, date }).lean();
+        quests = fresh?.quests ?? doc.quests;
+    } else {
+        return null;
     }
 
-    await redis.setJson(cacheKey(userId, date), updatedQuests, secondsUntilUTCMidnight());
+    await redis.setJson(cacheKey(userId, date), quests, secondsUntilUTCMidnight());
 
-    const allComplete = updatedQuests.every((q) => q.completed);
+    const allComplete = quests.every((q) => q.completed);
 
     return {
         questCompleted,

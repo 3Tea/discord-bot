@@ -133,17 +133,24 @@ async function applyPenalty(ctx: RobContext, amount: number, percentage: number)
         .setColor(0xed4245);
 }
 
-/**
- * Roll and settle the rob. Caller must already hold the robber cooldown and the target lock.
- * Balances are read fresh here (after the locks), so the steal is computed from current state.
- */
-async function settleRob(ctx: RobContext, immunityKey: string): Promise<EmbedBuilder> {
-    const { locale, interaction, target, guildId, robberId } = ctx;
+interface RobBalances {
+    robberCoin: number;
+    targetCoin: number;
+}
+
+/** Read both balances fresh, after the locks are held, so the steal is computed from current state. */
+async function readRobBalances(ctx: RobContext): Promise<RobBalances> {
     const [robberBalance, targetBalance] = await Promise.all([
-        CurrencyService.getBalance(robberId, guildId),
-        CurrencyService.getBalance(target.id, guildId),
+        CurrencyService.getBalance(ctx.robberId, ctx.guildId),
+        CurrencyService.getBalance(ctx.target.id, ctx.guildId),
     ]);
-    const result = SocialService.rollRob(robberBalance.coin, targetBalance.coin, ctx.config);
+    return { robberCoin: robberBalance.coin, targetCoin: targetBalance.coin };
+}
+
+/** Roll and settle the rob. Caller must already hold the robber cooldown and the target lock. */
+async function settleRob(ctx: RobContext, immunityKey: string, balances: RobBalances): Promise<EmbedBuilder> {
+    const { locale, interaction, target, guildId, robberId } = ctx;
+    const result = SocialService.rollRob(balances.robberCoin, balances.targetCoin, ctx.config);
 
     if (!result.success) return applyPenalty(ctx, result.amount, result.percentage);
 
@@ -209,8 +216,10 @@ async function runRob(ctx: RobContext): Promise<EmbedBuilder> {
     try {
         const blocked = await checkTargetState(ctx, immunityKey);
         if (blocked) return blocked;
+        const balances = await readRobBalances(ctx);
+        // From the roll on, the attempt counts: the cooldown is kept even if settling fails later
         attempted = true;
-        return await settleRob(ctx, immunityKey);
+        return await settleRob(ctx, immunityKey, balances);
     } finally {
         // Validation failures and errors before the roll don't cost the robber their cooldown.
         if (!attempted) await redis.deleteKey(cdKey).catch(() => 0);

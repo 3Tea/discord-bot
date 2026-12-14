@@ -15,6 +15,10 @@ export class RedisService {
     private connected: boolean;
     private errorLogged: boolean;
     protected options: Options;
+    /** Keys deleted while Redis was unreachable — replayed on reconnect so stale entries don't resurface. */
+    private readonly pendingDeletes = new Set<string>();
+    /** Fallback keys holding raw strings (setKey/setKeyNX) rather than JSON values (setJson). */
+    private readonly rawFallbackKeys = new Set<string>();
 
     constructor(options?: Options) {
         this.options = options ?? { monitor: false };
@@ -22,6 +26,8 @@ export class RedisService {
         this.connected = false;
         this.errorLogged = false;
         this.fallback = new NodeCache({ stdTTL: this.ttl, checkperiod: 60 });
+        this.fallback.on("expired", (key: string) => this.rawFallbackKeys.delete(key));
+        this.fallback.on("del", (key: string) => this.rawFallbackKeys.delete(key));
 
         this.client = new Redis(REDIS.REDIS_URL, {
             // Keep reconnecting forever with capped backoff — never give up (returning null would
@@ -51,6 +57,9 @@ export class RedisService {
         this.client.on("ready", () => {
             this.connected = true;
             logger.info("Redis ready — using Redis as cache backend");
+            this.reconcileAfterOutage().catch((error: unknown) => {
+                logger.warn(`Redis reconcile failed: ${error instanceof Error ? error.message : String(error)}`);
+            });
 
             if (this.options?.monitor) {
                 this.client
@@ -67,6 +76,52 @@ export class RedisService {
         });
     }
 
+    /**
+     * After Redis comes back, carry over what happened on the in-memory fallback during the outage:
+     * replay deletes (so invalidated caches/blocks don't resurface) and copy still-live keys with
+     * SET NX + remaining TTL (so cooldowns, locks and claim markers survive). NX never overwrites a
+     * newer value written to Redis since reconnecting. The fallback is cleared afterwards.
+     */
+    private async reconcileAfterOutage(): Promise<void> {
+        const deletes = [...this.pendingDeletes];
+        const keys = this.fallback.keys();
+        if (deletes.length === 0 && keys.length === 0) return;
+
+        const pipeline = this.client.pipeline();
+        if (deletes.length > 0) pipeline.del(...deletes);
+        let migrated = 0;
+        for (const key of keys) {
+            if (this.queueFallbackEntry(pipeline, key)) migrated++;
+        }
+        await pipeline.exec();
+
+        this.pendingDeletes.clear();
+        this.fallback.flushAll();
+        this.rawFallbackKeys.clear();
+        logger.info(
+            `Redis reconciled after outage: ${deletes.length} delete(s) replayed, ${migrated} key(s) carried over`
+        );
+    }
+
+    /** Queue one live fallback entry for Redis. Returns false when it expired or can't be carried over. */
+    private queueFallbackEntry(pipeline: ReturnType<Redis["pipeline"]>, key: string): boolean {
+        const value: unknown = this.fallback.get(key);
+        const expiresAt = this.fallback.getTtl(key); // epoch ms, 0 = no expiry
+        if (value === undefined || expiresAt === undefined) return false;
+        const ttl = expiresAt === 0 ? 0 : Math.ceil((expiresAt - Date.now()) / 1000);
+        if (expiresAt !== 0 && ttl <= 0) return false;
+
+        if (value instanceof Set) {
+            const members = [...(value as Set<string>)];
+            if (members.length > 0) pipeline.sadd(key, ...members);
+            return members.length > 0;
+        }
+        const serialized = this.rawFallbackKeys.has(key) && typeof value === "string" ? value : JSON.stringify(value);
+        if (ttl > 0) pipeline.set(key, serialized, "EX", ttl, "NX");
+        else pipeline.set(key, serialized, "NX");
+        return true;
+    }
+
     async setJson(key: string, value: unknown, time?: number): Promise<string | null> {
         const ttl = time || this.ttl;
 
@@ -79,6 +134,7 @@ export class RedisService {
             }
         }
 
+        this.rawFallbackKeys.delete(key);
         this.fallback.set(key, value, ttl);
         return "OK";
     }
@@ -106,6 +162,7 @@ export class RedisService {
             }
         }
 
+        this.pendingDeletes.add(key);
         return this.fallback.del(key);
     }
 
@@ -148,6 +205,7 @@ export class RedisService {
             }
         }
 
+        this.rawFallbackKeys.add(key);
         this.fallback.set(key, value, ttl || 0);
         return "OK";
     }
@@ -171,6 +229,7 @@ export class RedisService {
         if (this.fallback.has(key)) {
             return false;
         }
+        this.rawFallbackKeys.add(key);
         this.fallback.set(key, value, ttl);
         return true;
     }

@@ -34,7 +34,7 @@ All notable changes to this project are documented in this file. The format is b
 - `GuildMembers` intent is opt-in via `ENABLE_GUILD_MEMBERS_INTENT=true` (enable "Server Members Intent" in the Developer Portal first). Without it, welcome/goodbye/boost notifications stay off and `/settings` says why; `/economy bulk` targets users with an economy record.
 - Slash commands are re-deployed only when they change (`FORCE_DEPLOY_COMMANDS=true` to force).
 - The bot waits for MongoDB before logging in, exits on startup failure (pm2 restarts it), logs unhandled errors and shuts down within 10s.
-- Redis reconnects automatically after an outage instead of falling back to memory until restart.
+- Redis reconnects automatically after an outage (instead of staying on memory until restart) and carries over cooldowns and cache invalidations made while it was down.
 - ~240 untranslated strings per language translated (moderation, confession, work, fish, gamble, rob, gift, reward settings) plus remaining hardcoded labels (dungeon skills, team turns, leaderboards, rank cards, confession embeds).
 - CI checks every pull request (typecheck, ESLint 10, Prettier, locale validation, build).
 

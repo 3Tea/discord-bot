@@ -591,7 +591,7 @@ Shared handler pattern: `mangaCommand(source)` in `src/util/manga/handler.ts` ge
 - Methods: `setJson`, `getJson`, `setKey`, `getKey`, `deleteKey`, `ttlKey`, `flushdb`
 - `setKeyNX(key, value, ttl)` — atomic set-if-not-exists (uses `SET NX EX`), returns `boolean`. Fails closed (returns `false`) if Redis is connected but the call errors; uses the in-memory fallback only when Redis is not connected
 - Counters: `incrKey(key, ttl?)` (INCR) and `incrByKey(key, amount, ttl)` (INCRBY) — atomic; don't use `getJson`/`setJson` read-modify-write for counters
-- Reconnects forever with capped backoff (max 5s); while disconnected every method falls back to the in-memory `NodeCache`
+- Reconnects forever with capped backoff (max 5s); while disconnected every method falls back to the in-memory `NodeCache`. On reconnect, deletes made during the outage are replayed and live fallback keys are copied to Redis with `SET NX` + remaining TTL (cooldowns/locks survive, stale caches don't resurface)
 - Used for: image cache (10min TTL), voice channel ownership (12hr TTL), rate limiting (120s default), locale preferences (30-day TTL), XP anti-spam cooldowns, manga free-use counter (UTC-midnight TTL), premium status cache (5min TTL)
 
 ## Environment
