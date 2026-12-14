@@ -37,7 +37,7 @@ Khi kênh được tạo, bảng điều khiển với các nút sẽ xuất hi�
 | 🚫 Chặn | Chặn người dùng và ngắt kết nối | 5 giây |
 | 👢 Đuổi | Đuổi người dùng với tùy chọn chặn luôn | 5 giây |
 | 🔄 Chuyển | Chuyển quyền sở hữu cho người khác | 5 giây |
-| ✏️ Đổi Tên | Đổi tên kênh (tối đa 50 ký tự) | 120 giây |
+| ✏️ Đổi Tên | Đổi tên kênh (tối đa 50 ký tự) | 310 giây |
 | 🔢 Giới Hạn | Đặt số người tối đa (0–99, 0 = không giới hạn) | 120 giây |
 
 > **Mẹo:** Cho Phép vượt qua cả Khóa và Ẩn — người được cho phép luôn có thể tham gia và nhìn thấy kênh.
@@ -66,7 +66,7 @@ Bạn cũng có thể dùng các lệnh con `/voice` thay vì nút trên bảng:
 - **Transfer** trao toàn quyền cho chủ mới — danh sách permit và block của bạn bị xóa, chủ mới bắt đầu từ đầu
 - Bạn **không thể** tự permit, block, kick hoặc transfer cho chính mình
 - **Kick** hiện xác nhận — bạn có thể chọn "Chỉ đuổi" hoặc "Đuổi và Chặn"
-- **Đổi tên** bị giới hạn tốc độ 2 lần mỗi 10 phút (giới hạn Discord API)
+- **Đổi tên** bị giới hạn tốc độ 2 lần mỗi 10 phút (giới hạn Discord API). Nếu Discord đang giữ lượt đổi tên, bot sẽ báo đã xếp hàng và tự áp dụng sau
 - Chat thoại trong kênh kiếm **Voice XP** (5 XP/phút khi có 2+ người)
 
 ## Dành Cho Admin

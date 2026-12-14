@@ -57,7 +57,7 @@ New unlocks are highlighted with a `🎉 New achievements unlocked!` section pre
 
 Rewards paid via `CurrencyService.addCoin/addGem` (per-guild) and `WalletService.addStar` (global). Transaction type: `achievement_reward`. Metadata: `{ achievementId, achievementName }`.
 
-**Star rewards and guilds**: Achievements are per-guild (stored with `guildId`), but star rewards go to the global wallet. A user can earn star rewards for the same achievement in different servers. This is intentional — incentivizes multi-server activity.
+**Star rewards and guilds**: Achievements are per-guild (stored with `guildId`), but star rewards go to the global wallet, so they are paid **once per user across all servers** (since v5.11.0 — previously they could be farmed by running `/achievements` in many servers). When a star-paying achievement unlocks, a marker row with `guildId: "global"` is upserted; stars are paid only if that upsert inserted it. An unlock in another server older than 60s counts as already paid (pre-5.11 unlocks). Coin and gem remain per-guild. `newUnlocks` omits the star part of the reward when it wasn't paid. Queries for a guild's achievements always filter by a real guild ID, so the `global` rows never appear as a server's achievements.
 
 ## Tracking Flow
 

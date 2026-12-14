@@ -162,7 +162,9 @@ Checked at two points:
 
 ### Intent Requirements
 
-The `GuildMembers` privileged intent is required for `GuildMemberAdd`, `GuildMemberRemove`, and `GuildMemberUpdate` events. This intent must be enabled in the Discord Developer Portal.
+The `GuildMembers` privileged intent is required for `GuildMemberAdd`, `GuildMemberRemove`, and `GuildMemberUpdate` events. It is opt-in: enable "Server Members Intent" in the Discord Developer Portal first, then set `ENABLE_GUILD_MEMBERS_INTENT=true` (enabling it in code without the Portal toggle makes login fail with "Used disallowed intents").
+
+While the flag is off, welcome/goodbye/boost/milestone notifications never fire. `/settings notifications view|toggle|channel|milestone-thresholds` still save the config but append `notification.settings.intent_warning` so admins know why nothing is posted.
 
 ## Service Architecture
 

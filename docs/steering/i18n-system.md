@@ -157,6 +157,12 @@ Sets or resets the server's default language.
 | `setGuildLocale(guildId, locale)` | `findOneAndUpdate` with `$set`, upsert | `setKey("locale:guild:{id}", locale, 30d)` |
 | `resetGuildLocale(guildId)` | `findOneAndUpdate` with `$unset` | `setKey("locale:guild:{id}", "none", 30d)` |
 
+## Validation
+
+`npm run check:locales` (`.github/scripts/check_locales.py`, also run in CI on every PR) fails on: invalid JSON, keys missing from or extra to `en.json`, `{{interpolation}}` token sets that differ from `en.json`, and `cmd.*.desc` values over Discord's 100-char limit. It warns on values identical to English prose (untranslated placeholders); the only intentional one is the brand name `info.title`.
+
+Locale files are flat (`"a.b.c": "..."`), 4-space indented, `ensure_ascii=False`, trailing newline — `json.dumps(d, ensure_ascii=False, indent=4) + "\n"` round-trips them byte-for-byte.
+
 ## Translation Key Convention
 
 Flat JSON structure with dot-separated keys: `{feature}.{context}.{detail}`.

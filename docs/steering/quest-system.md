@@ -62,6 +62,11 @@ Deterministic via `SHA-256(userId:date:difficulty)`. Same user + same UTC day = 
 | Medium | 20 | 30 | 40 |
 | Hard | 35 | 50 | 70 |
 
+### Concurrency
+
+- **Progress**: `trackProgress` advances a quest with an atomic `$inc` on the matched array element (`completed: false`, `progress < target`), retrying once on a fresh read if a concurrent event filled it. Completion flips `completed: false → true` with a guarded update; only the call that wins the flip pays the coin reward. If that coin payment fails, the reward is lost rather than paid twice.
+- **Claim**: `/quest claim` sets `claimed: true` with a guarded `findOneAndUpdate({ userId, date, claimed: false })` BEFORE paying stars, so concurrent claims (two devices/servers) pay once. Streak is computed from the pre-update document.
+
 ### All-3-complete bonus (star, global wallet, requires `/quest claim`)
 
 | | Free | Star | Galaxy |

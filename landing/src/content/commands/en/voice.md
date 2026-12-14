@@ -3,7 +3,7 @@ title: Voice Channel Management
 command: voice
 category: voice
 description: Create and manage temporary voice channels with full control over permissions, naming, and user access.
-cooldown: "5s–120s"
+cooldown: "5s–310s"
 ---
 
 ## Subcommands
@@ -48,4 +48,4 @@ Use `/voice name` to rename your room and `/voice limit` to set the maximum numb
 
 When everyone leaves the room, it is automatically deleted. Your ownership data expires after 12 hours of inactivity.
 
-> **Warning:** Name and limit changes have a **120-second** cooldown. All other commands have a **5-second** cooldown. You must be the room owner to use these commands.
+> **Warning:** Renames have a **310-second** cooldown (Discord allows 2 renames per 10 minutes) and limit changes a **120-second** cooldown. All other commands have a **5-second** cooldown. You must be the room owner to use these commands.

@@ -120,7 +120,7 @@ All pre-existing per-guild configuration subcommands (`gambling-config-*`, `work
 | Subcommand | Action | Transaction logged |
 |------------|--------|-------------------|
 | `admin set-coin @user <amount>` | Set exact coin amount | Delta (new − old), type `admin` |
-| `admin add-coin @user <amount>` | Add/subtract coins | Exact amount, type `admin` |
+| `admin add-coin @user <amount>` | Add/subtract coins | Negative amounts are clamped so the balance never goes below 0 (`adjustBalanceClamped`); the applied delta is reported and logged. Type `admin` |
 | `admin set-gem @user <amount>` | Set exact gem amount | Delta (new − old), type `admin` |
 | `admin add-gem @user <amount>` | Add/subtract gems | Exact amount, type `admin` |
 
@@ -166,7 +166,8 @@ Undoes a specific transaction by its short ID.
 | Reversal | Applies the inverse delta (`coinDelta × -1`, `gemDelta × -1`) to the user's balance |
 | Logging | Creates a new transaction of type `"reverse"` referencing the original ID |
 | Balance guard | If reversal would make balance negative, command fails with an error |
-| Idempotency | Each transaction can only be reversed once (tracked via metadata flag) |
+| Idempotency | Each transaction can only be reversed once: `metadata.reversed` is claimed with a guarded `findOneAndUpdate` BEFORE balances change (released only if the balance update fails) |
+| Lookup | Short ID = suffix of the ObjectId hex, matched via aggregation `$regexMatch` on `$toString: "$_id"` (a `$regex` on `_id` throws on ObjectId) |
 
 ### `/economy admin` — Freeze / Unfreeze
 
@@ -226,7 +227,11 @@ Awards currency to multiple members at once.
 |--------|-------------|
 | `amount` | Coin or gem amount per user |
 | `currency` | `coin` or `gem` |
-| `@role` | Restrict to members with this role. Omit for all members |
+| `@role` | Restrict to members with this role. Omit for all members. Requires `ENABLE_GUILD_MEMBERS_INTENT=true`; without the intent it is refused with `economy.bulk.role_requires_intent` |
+
+**Target set:** with the GuildMembers intent, all non-bot guild members (`guild.members.fetch()`). Without it, every user with a `UserEconomy` document in the guild (the confirm embed shows `economy.bulk.no_intent_note`) — a full member fetch would hang 120s without the intent.
+
+The 30s confirmation wait and the operation have separate error handling: a failed operation shows `common.error`, not "timed out".
 
 Uses `bulkWrite` for efficiency. Transaction type: `"bulk_distribute"` per user. Progress embed shown; large guilds are processed in batches.
 
@@ -518,11 +523,11 @@ Admin commands (under `/economy config`): `gambling-config-view`, `gambling-conf
 ### Bet Flow
 
 1. Validate config enabled + bet within min/max
-2. Check Redis cooldown (`gamble_cd:{guildId}:{userId}`, 30s fixed)
+2. Claim Redis cooldown atomically with `setKeyNX` (`gamble_cd:{guildId}:{userId}`, 30s fixed); released if the bet fails
 3. Atomic deduct via `CurrencyService.deduct()`
 4. Play game via `GamblingService`
 5. If win: `CurrencyService.addCoin(payout)`
-6. Set Redis cooldown (30s)
+6. (cooldown was already claimed in step 2)
 7. Transaction type: `"gambling"` with game metadata
 
 ## Work & Task Commands
@@ -579,7 +584,7 @@ User-to-user coin transfer commands. Rob acts as a net coin sink.
 
 - **Min balance:** Target must have ≥100 coin (configurable) to be robbed
 - **Immunity:** Target gets **2h immunity** (fixed constant) after being successfully robbed
-- **Cooldown:** Robber has **6h cooldown** (fixed constant) between attempts
+- **Cooldown:** Robber has **6h cooldown** (fixed constant) between attempts, claimed with `setKeyNX` before the attempt (released if validation fails before any coin moves). A 15s per-target lock (`rob_lock:{guildId}:{targetId}`) serialises robs of the same target, balances are re-read after the lock, and target immunity is set only on success
 
 ### Rob Economics
 
@@ -605,3 +610,13 @@ Rob cooldown (6h) and immunity duration (2h) are **fixed constants** — not adm
 Admin commands (under `/economy config`): `social-config-view`, `social-config-toggle`, `social-config-set`
 
 Transaction types: `"gift"`, `"rob"`, `"rob_penalty"`
+
+## Concurrency Rules
+
+All payouts follow two rules (since v5.11.0):
+
+1. **Cooldowns are claimed before the payout** with `redis.setKeyNX(cdKey, "1", ttl)` — `/work`, `/fish`, `/mine`, `/gamble`, `/rob`. When NX fails the remaining time comes from `ttlKey`. The key is deleted only if the command aborts before any currency moves.
+2. **One-time rewards are gated by a guarded write** — quest claims (`claimed: false` filter), quest completion (`completed: false` flip), level-up rewards (`level: { $lt: newLevel }`), transaction reversal (`metadata.reversed`), first-time pray/curse (upsert detection). The reward is paid only when the guarded write matched.
+
+`setKeyNX` fails closed (returns `false`) if Redis is connected but the call errors, so a Redis hiccup shows "on cooldown/busy" instead of allowing a double payout. When Redis is down entirely the in-memory fallback is used (single process).
+

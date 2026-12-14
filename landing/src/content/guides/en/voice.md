@@ -37,7 +37,7 @@ When your channel is created, a control panel with buttons appears. Here's what 
 | 🚫 Block | Block a user and disconnect them | 5s |
 | 👢 Kick | Kick a user with option to also block | 5s |
 | 🔄 Transfer | Transfer ownership to someone else | 5s |
-| ✏️ Rename | Change your channel name (max 50 chars) | 120s |
+| ✏️ Rename | Change your channel name (max 50 chars) | 310s |
 | 🔢 Limit | Set maximum users (0–99, 0 = unlimited) | 120s |
 
 > **Tip:** Permit overrides both Lock and Hide — permitted users can always join and see your channel.
@@ -66,7 +66,7 @@ You can also use `/voice` subcommands instead of the panel buttons:
 - **Transfer** gives full control to the new owner — your permit and block lists are cleared, and the new owner starts fresh
 - You **cannot** target yourself for permit, block, kick, or transfer
 - **Kick** shows a confirmation — you can choose "Kick only" or "Kick & Block"
-- **Rename** is rate-limited to 2 changes per 10 minutes (Discord API limit)
+- **Rename** is rate-limited to 2 changes per 10 minutes (Discord API limit). If Discord is still holding a rename, the bot tells you it is queued and applies it automatically
 - Voice chat in your channel earns **Voice XP** (5 XP/min when 2+ humans are present)
 
 ## For Admins & Mods

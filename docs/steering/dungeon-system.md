@@ -57,7 +57,7 @@
 - Max **3 turns** per combat encounter
 - Monster still alive after 3 turns → user escapes (no reward, no penalty)
 - Button timeout: **30 seconds** → auto-run
-- Combat state stored in Redis (`dungeon_combat:{userId}`, TTL: 60s)
+- Combat state stored in Redis (`dungeon_combat:{userId}`, TTL: 90s = 60s idle timer + 30s margin, so the timer can still find and end the encounter)
 
 ### Combat Rewards (on win)
 
@@ -156,7 +156,7 @@ Monster names are cosmetic — HP and damage are calculated by floor formula, no
 | `activeBuff` | Object / null | Active buff with type and remaining ticks |
 | `messageId` | String | Discord message ID (reused across encounters) |
 
-### Combat State (`dungeon_combat:{userId}`, TTL: 60s)
+### Combat State (`dungeon_combat:{userId}`, TTL: 90s)
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -172,7 +172,7 @@ Monster names are cosmetic — HP and damage are calculated by floor formula, no
 | `monsterName` | String | Display name |
 | `monsterEmoji` | String | Display emoji |
 
-### Merchant State (`dungeon_merchant:{userId}`, TTL: 60s)
+### Merchant State (`dungeon_merchant:{userId}`, TTL: 90s)
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -275,3 +275,10 @@ NPC merchant pricing and mechanics — heal amount calculation, buff assignment,
 - **Economy system**: [economy-system.md](economy-system.md) — CurrencyService, transaction logging
 - **Global wallet**: [global-wallet.md](global-wallet.md) — star drop mechanics
 - **Mine system**: [mine-system.md](mine-system.md) — shares depth/checkpoint pattern
+
+## Ownership & Locks
+
+- **Button ownership**: dungeon button IDs are fixed, so every solo handler (attack, skills, ultimate, defend, run, continue, leave, heal, buff, exchange) first rejects clicks on a message that isn't the clicker's current run (`isForeignRunMessage`: `message.interactionMetadata.user` and `runState.messageId`) with `dungeon.not_your_run` — before any state changes.
+- **Per-user lock**: `dungeon_lock:{userId}` (`setKeyNX`, 3s) wraps combat actions and also Continue, Leave, Buff and Exchange, so double-clicks can't resolve two encounters or buy twice. `/dungeon solo` has a 10s start lock.
+- **Timeouts**: when the 60s idle timer fires and the combat/merchant key is missing, it is still treated as a timeout for the current encounter: buttons are removed and Continue/Leave (or the end state) shown, so a run is never stuck for 15 minutes.
+

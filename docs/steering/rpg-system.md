@@ -164,6 +164,8 @@ Determined by SPD comparison: higher SPD goes first. User attacks first if tied.
 - Monster stats scaled by party size
 - Rewards split equally
 - 30-minute TTL, 10-minute cooldown
+- Joins are serialized: each user's active-party slot is claimed with `setKeyNX`, then the member is appended under `team_join_lock:{partyId}`; the slot is released if the join fails. Blocklisted users can't join (`isUserBlockedQuick`)
+- `handleTeam` runs cooldowns (only if the run started) and `cleanupParty` in a `finally`, so an error never leaves members locked out for 30 minutes
 
 ## Equipment System
 
@@ -336,3 +338,10 @@ Existing dungeon buttons (attack, defend, run, continue, leave, merchant actions
 - **Quest system:** [quest-system.md](quest-system.md) -- daily quests (separate from guild quests)
 - **Achievement system:** [achievement-system.md](achievement-system.md) -- dungeon/combat achievements
 - **Premium system:** [premium-system.md](premium-system.md) -- dungeon cooldown tiers
+
+## Integrity Rules
+
+- **Crafting / advancement costs**: `CharacterService.spendGoldAndMaterials()` takes gold and all materials in ONE update with a `$gte` guard per resource — nothing is lost if one is short, and concurrent spends can't go negative. Class advancement uses `advanceClassWithCost()`, which also sets `advancedClass` in the same write and only matches `advancedClass: null`, so two concurrent confirmations can't both pay. Confirm clicks are `deferUpdate()`d before DB work.
+- **Guild quest claims**: `claimQuest` runs a conditional `$pull { userId, activeQuests: questId }` first and pays only when it modified the doc. Branch weekly/event reward markers are claimed with `setKeyNX`; quest progress, branch progress and event scores use `redis.incrByKey`.
+- **PvP**: the accept wait and match execution have separate try blocks; `runAcceptedMatch` always calls `PvPService.cleanupMatch` in `finally`, so an error mid-match never leaves both players "already in a match" for 10 minutes. A blocklisted defender's accept closes the challenge. Turn clicks have a double-submit guard.
+

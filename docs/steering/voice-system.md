@@ -42,7 +42,7 @@ All subcommands require the user to be in their own temporary voice channel and 
 | Subcommand | Parameters | Cooldown Key | Cooldown | Action |
 |------------|-----------|-------------|----------|--------|
 | `limit` | `number` (int 0-99, required) | `setUserLimit:{channelId}` | 120s | Set channel user limit |
-| `name` | `string` (max 50 chars, required) | `setVoiceName:{channelId}` | 120s | Rename channel to `"* {name}"` |
+| `name` | `string` (max 50 chars, required) | `setVoiceName:{channelId}` | 310s | Rename channel to `"* {name}"` |
 | `lock` | none | `cd:lock:{channelId}` | 5s | Set `@everyone` Connect=false, ViewChannel=true |
 | `unlock` | none | `cd:lock:{channelId}` | 5s | Set `@everyone` Connect=null, ViewChannel=true |
 | `hide` | none | `cd:lock:{channelId}` | 5s | Set `@everyone` Connect=false, ViewChannel=false |
@@ -99,7 +99,7 @@ Two rows of buttons, 5 + 4:
 | `voiceLock.button.ts` | `voice_lock` | deferReply -> validateOwner -> checkCooldown -> edit @everyone overwrites -> set state -> editReply | `cd:lock:{channelId}` 5s |
 | `voiceUnlock.button.ts` | `voice_unlock` | deferReply -> validateOwner -> checkCooldown -> edit @everyone overwrites -> set state -> editReply | `cd:lock:{channelId}` 5s |
 | `voiceHide.button.ts` | `voice_hide` | deferReply -> validateOwner -> checkCooldown -> edit @everyone overwrites -> set state -> editReply | `cd:lock:{channelId}` 5s |
-| `voiceRename.button.ts` | `voice_rename` | validateOwner -> checkCooldown -> showModal (`voice_modal_rename`) | `setVoiceName:{channelId}` 120s |
+| `voiceRename.button.ts` | `voice_rename` | validateOwner -> checkCooldown -> showModal (`voice_modal_rename`) | `setVoiceName:{channelId}` 310s |
 | `voiceLimit.button.ts` | `voice_limit` | validateOwner -> checkCooldown -> showModal (`voice_modal_limit`) | `setUserLimit:{channelId}` 120s |
 | `voicePermit.button.ts` | `voice_permit` | validateOwner -> reply with UserSelectMenu (`voice_select_permit`) | none (cooldown on select) |
 | `voiceBlock.button.ts` | `voice_block` | validateOwner -> reply with UserSelectMenu (`voice_select_block`) | none (cooldown on select) |
@@ -128,8 +128,8 @@ Handled in `src/events/interactionCreateModal.ts`:
 
 | Modal customId | Input field | Action | Cooldown |
 |---------------|-------------|--------|----------|
-| `voice_modal_rename` | `voice_name_input` (Short, max 50) | Rename channel to `"* {input}"` -> updatePanel -> auto-delete reply after 5s | `setVoiceName:{channelId}` 120s |
-| `voice_modal_limit` | `voice_limit_input` (Short, max 2 chars) | Parse int, validate 0-99 -> setUserLimit -> updatePanel -> auto-delete reply after 5s | `setUserLimit:{channelId}` 120s |
+| `voice_modal_rename` | `voice_name_input` (Short, max 50) | deferReply (ephemeral) -> `renameVoiceChannel` (waits ≤4s; replies `voice.rename_queued` if Discord is rate-limiting, panel refreshes when it lands) -> updatePanel | `setVoiceName:{channelId}` 310s |
+| `voice_modal_limit` | `voice_limit_input` (Short, max 2 chars) | Parse int, validate 0-99 -> setUserLimit -> updatePanel -> ephemeral reply | `setUserLimit:{channelId}` 120s |
 
 ## Channel States
 
@@ -221,7 +221,7 @@ All voice state is stored in Redis. No MongoDB models are used for voice channel
 | `cd:block:{channelId}` | `1` | 5s | Cooldown for block action |
 | `cd:kick:{channelId}` | `1` | 10s | Cooldown for kick action |
 | `cd:transfer:{channelId}` | `1` | 5s | Cooldown for transfer action |
-| `setVoiceName:{channelId}` | `1` | 120s | Cooldown for rename (slash + modal) |
+| `setVoiceName:{channelId}` | `1` | 310s (`VOICE_RENAME_COOLDOWN_SEC`) | Cooldown for rename (slash + modal), set before the request |
 | `setUserLimit:{channelId}` | `1` | 120s | Cooldown for user limit (slash + modal) |
 
 ### Cleanup
@@ -254,10 +254,10 @@ After the action completes, `setCooldown(key, seconds)` stores the cooldown.
 | Block | 5s | `cd:block:{channelId}` |
 | Kick | 10s | `cd:kick:{channelId}` |
 | Transfer | 5s | `cd:transfer:{channelId}` |
-| Rename | 120s | `setVoiceName:{channelId}` |
+| Rename | 310s | `setVoiceName:{channelId}` |
 | User Limit | 120s | `setUserLimit:{channelId}` |
 
-Rename and limit have longer cooldowns because Discord rate-limits channel name/limit changes (2 per 10 minutes per channel).
+Rename and limit have longer cooldowns because Discord rate-limits channel name changes (2 per 10 minutes per channel). Rename confirmations are ephemeral and sent with `allowedMentions: { parse: [] }` because the name is user-controlled.
 
 ## Source Files
 

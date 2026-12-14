@@ -115,13 +115,20 @@ Published confessions include a Reply button that opens a modal for anonymous re
 
 1. User clicks Reply button on a published confession
 2. Modal appears with a text input (max 1500 chars, 5-minute timeout via `awaitModalSubmit`)
-3. On submit, check if the user has existing replies on this confession
-4. **First reply per user per confession**: free. **Second and subsequent**: costs 5 coins (atomic deduct via `CurrencyService`)
+3. On submit, apply the same gates as `/confession submit`: confession ban (`checkConfessionBan`), keyword filter (`confession.reply_keyword_blocked`) and `doc.guildId === interaction.guildId`
+4. Check if the user has existing replies on this confession. **First reply per user per confession**: free. **Second and subsequent**: costs 5 coins (atomic deduct via `CurrencyService`)
 5. Increment `replyCount` on the confession record
 6. If no thread exists on the public message, create one (`autoArchiveDuration: 1440` = 24 hours)
 7. Store `threadId` on the confession record for reuse
-8. Send an anonymous embed to the thread with footer `Anonymous Reply #N`
+8. Send an anonymous embed to the thread with footer `confession.embed.reply_footer` (guild locale)
 9. Create `ConfessionReply` record
+10. If posting fails after a charge, the 5 coins are refunded (`confession_refund`). Any error is answered on the modal submission so the user's "thinking…" state always resolves
+
+Embed titles, review fields, status labels, thread names and reply footers use `confession.embed.*` keys in the guild locale.
+
+### Anonymity in logs
+
+`/confession submit` option values are replaced with `[redacted]` before they reach `CommandLog` and the dev audit channel, and its reply is never replayed in the commands-audit thread (`ANONYMOUS_SUBCOMMANDS` in `interactionCreate.ts`). The log still records that the user ran the command and when. Admin subcommands (setup, ban, filter-*) are logged in full.
 
 Threads are created on-demand from the public message. If a previously created thread is no longer fetchable, a new one is created.
 

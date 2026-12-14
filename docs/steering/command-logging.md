@@ -75,6 +75,8 @@ Logging happens in `src/events/interactionCreate.ts`. After every `command.execu
 
 Command options are serialized by `serializeOptions()` which walks the interaction options tree. Subcommands are stored as `_subcommand`, subcommand groups as `_group`, and all other options as `{name: value}` pairs.
 
+**Redaction:** subcommands listed in `ANONYMOUS_SUBCOMMANDS` (`interactionCreate.ts`, currently `confession submit`) keep `_group`/`_subcommand` but every option value becomes `"[redacted]"`, and their replies are not replayed to the audit channel. Add a command there if its input is anonymous by design.
+
 ### Buffered Writes
 
 Logs are not written to MongoDB immediately. The service uses an in-memory buffer with two flush triggers:

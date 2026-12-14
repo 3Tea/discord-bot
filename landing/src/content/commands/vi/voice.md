@@ -3,7 +3,7 @@ title: Quản lý Kênh Thoại
 command: voice
 category: voice
 description: Tạo và quản lý các kênh thoại tạm thời với quyền kiểm soát hoàn toàn về quyền hạn, đặt tên và truy cập người dùng.
-cooldown: "5s–120s"
+cooldown: "5s–310s"
 ---
 
 ## Lệnh con
@@ -48,4 +48,4 @@ Sử dụng `/voice name` để đổi tên phòng của bạn và `/voice limit
 
 Khi mọi người rời khỏi phòng, nó sẽ tự động bị xóa. Dữ liệu sở hữu của bạn hết hạn sau 12 giờ không hoạt động.
 
-> **Lưu ý:** Thay đổi tên và giới hạn có **cooldown 120 giây**. Tất cả các lệnh khác có **cooldown 5 giây**. Bạn phải là chủ sở hữu phòng để sử dụng các lệnh này.
+> **Lưu ý:** Đổi tên có **cooldown 310 giây** (Discord chỉ cho đổi tên 2 lần mỗi 10 phút), thay đổi giới hạn có **cooldown 120 giây**. Tất cả các lệnh khác có **cooldown 5 giây**. Bạn phải là chủ sở hữu phòng để sử dụng các lệnh này.
