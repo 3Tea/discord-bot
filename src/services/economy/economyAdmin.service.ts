@@ -5,7 +5,7 @@ import EconomyFreezeModel from "../../models/economyFreeze.model";
 import UserEconomyModel from "../../models/userEconomy.model";
 import type { IUserEconomy } from "../../models/userEconomy.model";
 import TransactionModel from "../../models/transaction.model";
-import type { ITransaction } from "../../models/transaction.model";
+import type { ITransaction, TransactionType } from "../../models/transaction.model";
 import EconomySnapshotModel, { type ISnapshotEntry, type SnapshotScope } from "../../models/economySnapshot.model";
 
 function generateSnapshotId(): string {
@@ -460,7 +460,7 @@ interface HistoryResult {
 
 async function getHistory(opts: HistoryOptions): Promise<HistoryResult> {
     const filter: QueryFilter<ITransaction> = { userId: opts.userId, guildId: opts.guildId };
-    if (opts.type && opts.type !== "all") filter.type = opts.type;
+    if (opts.type && opts.type !== "all") filter.type = opts.type as TransactionType;
     if (opts.minAmount) {
         filter.$or = [
             { coinDelta: { $gte: opts.minAmount } },

@@ -35,3 +35,11 @@ export const SUPPORT_SERVER_LINK = process.env.SUPPORT_SERVER_LINK || "";
 export const URL_HOMEPAGE = process.env.URL_HOMEPAGE ?? "";
 export const URL_DISCUSSIONS = process.env.URL_DISCUSSIONS ?? "";
 export const DISCORD_TOKEN = process.env.DISCORD_TOKEN ?? "";
+
+/**
+ * Enable the privileged GuildMembers gateway intent. Only set to "true" after the
+ * "Server Members Intent" toggle is enabled in the Discord Developer Portal —
+ * otherwise the gateway rejects login with "Used disallowed intents".
+ * Required for welcome/goodbye/boost/milestone notifications and full member-list fetches.
+ */
+export const GUILD_MEMBERS_INTENT = process.env.ENABLE_GUILD_MEMBERS_INTENT === "true";

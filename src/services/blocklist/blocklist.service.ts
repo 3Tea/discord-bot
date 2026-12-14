@@ -40,10 +40,7 @@ async function unblockUser(userId: string): Promise<boolean> {
     return result.deletedCount > 0;
 }
 
-type BlockGuildResult =
-    | { status: "left" }
-    | { status: "not-in-guild" }
-    | { status: "leave-failed"; error: string };
+type BlockGuildResult = { status: "left" } | { status: "not-in-guild" } | { status: "leave-failed"; error: string };
 
 async function blockGuild(
     guildId: string,
@@ -86,10 +83,7 @@ async function unblockGuild(guildId: string): Promise<boolean> {
 }
 
 async function markGuildLeft(guildId: string): Promise<void> {
-    await BlocklistEntryModel.findOneAndUpdate(
-        { type: "guild", targetId: guildId },
-        { $set: { leftAt: new Date() } }
-    );
+    await BlocklistEntryModel.findOneAndUpdate({ type: "guild", targetId: guildId }, { $set: { leftAt: new Date() } });
 }
 
 async function isUserBlocked(userId: string): Promise<{ blocked: boolean; reason?: string }> {
@@ -97,9 +91,7 @@ async function isUserBlocked(userId: string): Promise<{ blocked: boolean; reason
     if (cached === "none") return { blocked: false };
     if (cached && typeof cached === "object") return { blocked: true, reason: cached.reason };
 
-    const doc = await BlocklistEntryModel.findOne({ type: "user", targetId: userId })
-        .select("reason")
-        .lean();
+    const doc = await BlocklistEntryModel.findOne({ type: "user", targetId: userId }).select("reason").lean();
     if (!doc) {
         await redis.setJson(userKey(userId), "none", CACHE_TTL);
         return { blocked: false };
@@ -113,9 +105,7 @@ async function isGuildBlocked(guildId: string): Promise<{ blocked: boolean; reas
     if (cached === "none") return { blocked: false };
     if (cached && typeof cached === "object") return { blocked: true, reason: cached.reason };
 
-    const doc = await BlocklistEntryModel.findOne({ type: "guild", targetId: guildId })
-        .select("reason")
-        .lean();
+    const doc = await BlocklistEntryModel.findOne({ type: "guild", targetId: guildId }).select("reason").lean();
     if (!doc) {
         await redis.setJson(guildKey(guildId), "none", CACHE_TTL);
         return { blocked: false };
@@ -135,11 +125,7 @@ async function listEntries(
 ): Promise<{ items: IBlocklistEntry[]; total: number }> {
     const skip = Math.max(0, (page - 1) * pageSize);
     const [items, total] = await Promise.all([
-        BlocklistEntryModel.find({ type })
-            .sort({ blockedAt: -1 })
-            .skip(skip)
-            .limit(pageSize)
-            .lean<IBlocklistEntry[]>(),
+        BlocklistEntryModel.find({ type }).sort({ blockedAt: -1 }).skip(skip).limit(pageSize).lean<IBlocklistEntry[]>(),
         BlocklistEntryModel.countDocuments({ type }),
     ]);
     return { items, total };

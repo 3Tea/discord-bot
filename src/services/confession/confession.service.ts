@@ -428,8 +428,7 @@ export async function setConfessionReviewMessageId(confessionId: string, reviewM
 }
 
 export type ModerationResult =
-    | { ok: true }
-    | { ok: false; code: "invalid_id" | "not_found" | "not_pending" | "config" | "send_failed" };
+    { ok: true } | { ok: false; code: "invalid_id" | "not_found" | "not_pending" | "config" | "send_failed" };
 
 export async function approveConfession(interaction: ButtonInteraction): Promise<ModerationResult> {
     const rawId = interaction.customId.split(":")[1];

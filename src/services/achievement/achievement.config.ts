@@ -1,14 +1,5 @@
 export type AchievementCategory =
-    | "economy"
-    | "xp"
-    | "mining"
-    | "dungeon"
-    | "social"
-    | "gambling"
-    | "voice"
-    | "activity"
-    | "quests"
-    | "stars";
+    "economy" | "xp" | "mining" | "dungeon" | "social" | "gambling" | "voice" | "activity" | "quests" | "stars";
 
 export interface AchievementReward {
     coin?: number;

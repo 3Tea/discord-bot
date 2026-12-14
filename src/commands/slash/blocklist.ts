@@ -1,9 +1,4 @@
-import {
-    ChatInputCommandInteraction,
-    EmbedBuilder,
-    MessageFlags,
-    SlashCommandBuilder,
-} from "discord.js";
+import { ChatInputCommandInteraction, EmbedBuilder, MessageFlags, SlashCommandBuilder } from "discord.js";
 import { BlocklistService } from "../../services/blocklist/blocklist.service";
 import { AuditService } from "../../services/audit/audit.service";
 import { DEV_USER_ID, GUILD_ID } from "../../util/config/index";
@@ -23,15 +18,9 @@ export default {
                 .setName("add-user")
                 .setDescription("Block a user globally")
                 .setDescriptionLocalizations(descriptionLocales("cmd.blocklist.add_user.desc"))
-                .addUserOption((opt) =>
-                    opt.setName("user").setDescription("User to block").setRequired(true)
-                )
+                .addUserOption((opt) => opt.setName("user").setDescription("User to block").setRequired(true))
                 .addStringOption((opt) =>
-                    opt
-                        .setName("reason")
-                        .setDescription("Reason (max 500 chars)")
-                        .setRequired(true)
-                        .setMaxLength(500)
+                    opt.setName("reason").setDescription("Reason (max 500 chars)").setRequired(true).setMaxLength(500)
                 )
         )
         .addSubcommand((sub) =>
@@ -39,24 +28,16 @@ export default {
                 .setName("remove-user")
                 .setDescription("Unblock a user globally")
                 .setDescriptionLocalizations(descriptionLocales("cmd.blocklist.remove_user.desc"))
-                .addUserOption((opt) =>
-                    opt.setName("user").setDescription("User to unblock").setRequired(true)
-                )
+                .addUserOption((opt) => opt.setName("user").setDescription("User to unblock").setRequired(true))
         )
         .addSubcommand((sub) =>
             sub
                 .setName("add-guild")
                 .setDescription("Block a guild globally (bot auto-leaves)")
                 .setDescriptionLocalizations(descriptionLocales("cmd.blocklist.add_guild.desc"))
+                .addStringOption((opt) => opt.setName("guild-id").setDescription("Guild ID").setRequired(true))
                 .addStringOption((opt) =>
-                    opt.setName("guild-id").setDescription("Guild ID").setRequired(true)
-                )
-                .addStringOption((opt) =>
-                    opt
-                        .setName("reason")
-                        .setDescription("Reason (max 500 chars)")
-                        .setRequired(true)
-                        .setMaxLength(500)
+                    opt.setName("reason").setDescription("Reason (max 500 chars)").setRequired(true).setMaxLength(500)
                 )
         )
         .addSubcommand((sub) =>
@@ -64,9 +45,7 @@ export default {
                 .setName("remove-guild")
                 .setDescription("Unblock a guild globally")
                 .setDescriptionLocalizations(descriptionLocales("cmd.blocklist.remove_guild.desc"))
-                .addStringOption((opt) =>
-                    opt.setName("guild-id").setDescription("Guild ID").setRequired(true)
-                )
+                .addStringOption((opt) => opt.setName("guild-id").setDescription("Guild ID").setRequired(true))
         )
         .addSubcommand((sub) =>
             sub
@@ -80,9 +59,7 @@ export default {
                         .setRequired(true)
                         .addChoices({ name: "user", value: "user" }, { name: "guild", value: "guild" })
                 )
-                .addIntegerOption((opt) =>
-                    opt.setName("page").setDescription("Page (default 1)").setMinValue(1)
-                )
+                .addIntegerOption((opt) => opt.setName("page").setDescription("Page (default 1)").setMinValue(1))
         )
         .addSubcommand((sub) =>
             sub
@@ -96,9 +73,7 @@ export default {
                         .setRequired(true)
                         .addChoices({ name: "user", value: "user" }, { name: "guild", value: "guild" })
                 )
-                .addStringOption((opt) =>
-                    opt.setName("target").setDescription("User ID or Guild ID").setRequired(true)
-                )
+                .addStringOption((opt) => opt.setName("target").setDescription("User ID or Guild ID").setRequired(true))
         ),
 
     async execute(interaction: ChatInputCommandInteraction) {
@@ -201,8 +176,8 @@ async function handleAddGuild(interaction: ChatInputCommandInteraction): Promise
         result.status === "left"
             ? " Bot left the guild."
             : result.status === "not-in-guild"
-                ? " Bot was not in this guild."
-                : ` ⚠️ Failed to leave — manual kick may be needed. Error: ${result.error}`;
+              ? " Bot was not in this guild."
+              : ` ⚠️ Failed to leave — manual kick may be needed. Error: ${result.error}`;
     await interaction.editReply(`Blocked guild \`${guildId}\`.${suffix} Reason: ${reason}`);
 }
 
@@ -229,17 +204,16 @@ async function handleList(interaction: ChatInputCommandInteraction): Promise<voi
     const { items, total } = await BlocklistService.listEntries(type, page, pageSize);
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
-    const lines = items
-        .map((e, i) => {
-            const n = (page - 1) * pageSize + i + 1;
-            const when = `<t:${Math.floor(new Date(e.blockedAt).getTime() / 1000)}:R>`;
-            const label =
-                type === "user"
-                    ? `<@${e.targetId}>`
-                    : `\`${e.targetId}\`${e.guildName ? ` (${e.guildName})` : ""}`;
-            return `${n}. ${label} — ${when} — ${e.reason}`;
-        })
-        .join("\n") || "No entries.";
+    const lines =
+        items
+            .map((e, i) => {
+                const n = (page - 1) * pageSize + i + 1;
+                const when = `<t:${Math.floor(new Date(e.blockedAt).getTime() / 1000)}:R>`;
+                const label =
+                    type === "user" ? `<@${e.targetId}>` : `\`${e.targetId}\`${e.guildName ? ` (${e.guildName})` : ""}`;
+                return `${n}. ${label} — ${when} — ${e.reason}`;
+            })
+            .join("\n") || "No entries.";
 
     const embed = new EmbedBuilder()
         .setTitle(`Blocklist: ${type} (page ${page} / ${totalPages})`)
