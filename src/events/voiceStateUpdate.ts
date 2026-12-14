@@ -1,3 +1,4 @@
+import type { Types } from "mongoose";
 import { ChannelType, Events, PermissionFlagsBits, VoiceChannel, VoiceState } from "discord.js";
 
 import redis from "../connector/redis";
@@ -62,6 +63,15 @@ async function cleanupChannelSessions(guildId: string, channelId: string): Promi
     if (toRemove.length > 0) {
         await redis.removeFromSet(VOICE_XP_SET, ...toRemove);
     }
+}
+
+/**
+ * Atomically raise the stored level. Concurrent XP grants (message + voice tick) that both cross
+ * the same boundary race here; only the one that actually moves the level gets to reward it.
+ */
+async function claimLevelUp(id: Types.ObjectId, newLevel: number): Promise<boolean> {
+    const res = await MemberXPModel.updateOne({ _id: id, level: { $lt: newLevel } }, { $set: { level: newLevel } });
+    return res.modifiedCount === 1;
 }
 
 export default {
@@ -226,8 +236,7 @@ async function tickVoiceXPSessions(): Promise<void> {
             await tickVoiceCoinReward(sUserId, sGuildId);
 
             const newLevel = levelFromXP(updated.xp);
-            if (newLevel > updated.level) {
-                await MemberXPModel.updateOne({ _id: updated._id }, { $set: { level: newLevel } });
+            if (newLevel > updated.level && (await claimLevelUp(updated._id, newLevel))) {
                 await rewardLevelUp(sUserId, sGuildId, newLevel);
                 // Level-up notification
                 try {
