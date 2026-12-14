@@ -196,6 +196,22 @@ export class RedisService {
         return current;
     }
 
+    /** Atomically add `amount` to an integer counter, refreshing its TTL. Returns the new value. */
+    async incrByKey(key: string, amount: number, ttl?: number): Promise<number> {
+        if (this.connected) {
+            try {
+                const val = await this.client.incrby(key, amount);
+                if (ttl) await this.client.expire(key, ttl).catch(() => 0);
+                return val;
+            } catch {
+                // fall through to in-memory
+            }
+        }
+        const current = (this.fallback.get<number>(key) ?? 0) + amount;
+        this.fallback.set(key, current, ttl ?? this.ttl);
+        return current;
+    }
+
     async getKey(key: string): Promise<string | null> {
         if (this.connected) {
             try {

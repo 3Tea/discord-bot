@@ -122,8 +122,7 @@ async function trackBranchProgress(guildId: string, action: QuestAction, amount:
         if (quest.action !== action) continue;
 
         const key = questProgressKey(guildId, weekKey, quest.index);
-        const current = (await redis.getJson<number>(key)) ?? 0;
-        await redis.setJson(key, current + amount, BRANCH_QUEST_TTL);
+        await redis.incrByKey(key, amount, BRANCH_QUEST_TTL);
     }
 
     // Track monthly event progress
@@ -157,9 +156,13 @@ function rewardClaimedKey(userId: string, guildId: string, weekKey: string): str
     return `branch_reward_claimed:${guildId}:${weekKey}:${userId}`;
 }
 
+/** Claimed markers are written with SET NX ("true") — older ones were JSON booleans. */
+function isClaimedMarker(val: boolean | string | null): boolean {
+    return val === true || val === "true";
+}
+
 async function isRewardClaimed(userId: string, guildId: string, weekKey: string): Promise<boolean> {
-    const val = await redis.getJson<boolean>(rewardClaimedKey(userId, guildId, weekKey));
-    return val === true;
+    return isClaimedMarker(await redis.getJson<boolean | string>(rewardClaimedKey(userId, guildId, weekKey)));
 }
 
 async function claimWeeklyReward(
@@ -175,8 +178,8 @@ async function claimWeeklyReward(
     const tier = WEEKLY_REWARD_TIERS.find((t) => completedCount >= t.minCompleted);
     if (!tier) return null;
 
-    // Mark as claimed first to prevent race conditions
-    await redis.setJson(rewardClaimedKey(userId, guildId, weekKey), true, BRANCH_QUEST_TTL);
+    // Claim atomically BEFORE paying — concurrent claims race on SET NX and only one pays
+    if (!(await redis.setKeyNX(rewardClaimedKey(userId, guildId, weekKey), "true", BRANCH_QUEST_TTL))) return null;
 
     // Distribute rewards
     await CharacterService.addGold(userId, tier.gold);
@@ -206,8 +209,7 @@ async function trackEventProgress(guildId: string, action: QuestAction, amount: 
 
     const monthKey = getMonthKey();
     const key = eventScoreKey(guildId, monthKey);
-    const current = (await redis.getJson<number>(key)) ?? 0;
-    await redis.setJson(key, current + amount, EVENT_SCORE_TTL);
+    await redis.incrByKey(key, amount, EVENT_SCORE_TTL);
 }
 
 async function getEventScore(guildId: string, monthKey: string): Promise<number> {
@@ -258,8 +260,10 @@ async function claimEventReward(
     const tier = EVENT_REWARD_TIERS.find((t) => rank <= t.maxRank);
     if (!tier) return null;
 
-    // Mark as claimed first to prevent race conditions
-    await redis.setJson(eventRewardClaimedKey(userId, guildId, monthKey), true, EVENT_SCORE_TTL);
+    // Claim atomically BEFORE paying — concurrent claims race on SET NX and only one pays
+    if (!(await redis.setKeyNX(eventRewardClaimedKey(userId, guildId, monthKey), "true", EVENT_SCORE_TTL))) {
+        return null;
+    }
 
     // Distribute rewards
     await CharacterService.addGold(userId, tier.gold);
@@ -274,8 +278,7 @@ async function claimEventReward(
 }
 
 async function isEventRewardClaimed(userId: string, guildId: string, monthKey: string): Promise<boolean> {
-    const val = await redis.getJson<boolean>(eventRewardClaimedKey(userId, guildId, monthKey));
-    return val === true;
+    return isClaimedMarker(await redis.getJson<boolean | string>(eventRewardClaimedKey(userId, guildId, monthKey)));
 }
 
 function getPreviousMonthKey(): string {
