@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { QueryFilter, UpdateQuery } from "mongoose";
+import type { QueryFilter, Types, UpdateQuery } from "mongoose";
 import redis from "../../connector/redis";
 import EconomyFreezeModel from "../../models/economyFreeze.model";
 import UserEconomyModel from "../../models/userEconomy.model";
@@ -498,6 +498,30 @@ async function getHistory(opts: HistoryOptions): Promise<HistoryResult> {
 
 // ─── Reverse Transaction ──────────────────────────────────────────────────────
 
+type TransactionRow = ITransaction & { _id: Types.ObjectId };
+
+/** Find transactions in a guild whose ObjectId hex ends with `shortId` (case-insensitive). */
+async function findByShortId(shortId: string, guildId: string): Promise<TransactionRow[]> {
+    // `_id: { $regex }` can't be cast to ObjectId — match on the hex string instead.
+    return TransactionModel.aggregate<TransactionRow>([
+        {
+            $match: {
+                guildId,
+                $expr: { $regexMatch: { input: { $toString: "$_id" }, regex: `${shortId.toLowerCase()}$` } },
+            },
+        },
+        { $sort: { createdAt: -1 } },
+        { $limit: 5 },
+    ]);
+}
+
+function reversalExpr(field: "$coin" | "$gem", delta: number): unknown {
+    // Clamp to zero when taking back, add back when restoring
+    if (delta > 0) return { $max: [{ $subtract: [field, delta] }, 0] };
+    if (delta < 0) return { $add: [field, -delta] };
+    return field;
+}
+
 async function reverseTransaction(
     shortId: string,
     guildId: string,
@@ -505,11 +529,7 @@ async function reverseTransaction(
 ): Promise<{ original: { type: string; coinDelta: number; gemDelta: number }; reversedId: string }> {
     if (!/^[a-f0-9]+$/i.test(shortId)) throw new Error("TRANSACTION_NOT_FOUND");
     if (shortId.length > 24) throw new Error("INVALID_ID");
-    const regex = new RegExp(`${shortId}$`);
-    const matches = await TransactionModel.find({ guildId, _id: { $regex: regex } })
-        .sort({ createdAt: -1 })
-        .limit(5)
-        .lean();
+    const matches = await findByShortId(shortId, guildId);
 
     if (matches.length === 0) throw new Error("TRANSACTION_NOT_FOUND");
     if (matches.length > 1) throw new Error("AMBIGUOUS_ID");
@@ -518,23 +538,37 @@ async function reverseTransaction(
 
     const nonReversibleTypes = ["level_up", "voice_reward", "reset", "rollback", "reverse"];
     if (nonReversibleTypes.includes(original.type)) throw new Error("NOT_REVERSIBLE");
-    if (original.metadata?.reversed) throw new Error("ALREADY_REVERSED");
 
-    // Atomic reversal — clamp to zero when taking back, add back when restoring
-    const filter = { userId: original.userId, guildId };
-    const coinExpr =
-        original.coinDelta > 0
-            ? { $max: [{ $subtract: ["$coin", original.coinDelta] }, 0] }
-            : original.coinDelta < 0
-              ? { $add: ["$coin", -original.coinDelta] }
-              : "$coin";
-    const gemExpr =
-        original.gemDelta > 0
-            ? { $max: [{ $subtract: ["$gem", original.gemDelta] }, 0] }
-            : original.gemDelta < 0
-              ? { $add: ["$gem", -original.gemDelta] }
-              : "$gem";
-    await UserEconomyModel.updateOne(filter, [{ $set: { coin: coinExpr, gem: gemExpr } }], { updatePipeline: true });
+    // Claim the reversal atomically BEFORE touching balances — two admins (or a double submit)
+    // reversing the same transaction race here and only one wins.
+    const claimed = await TransactionModel.findOneAndUpdate(
+        { _id: original._id, "metadata.reversed": { $ne: true } },
+        { $set: { "metadata.reversed": true, "metadata.reversedBy": adminId } },
+        { returnDocument: "after" }
+    );
+    if (!claimed) throw new Error("ALREADY_REVERSED");
+
+    try {
+        await UserEconomyModel.updateOne(
+            { userId: original.userId, guildId },
+            [
+                {
+                    $set: {
+                        coin: reversalExpr("$coin", original.coinDelta),
+                        gem: reversalExpr("$gem", original.gemDelta),
+                    },
+                },
+            ],
+            { updatePipeline: true }
+        );
+    } catch (error) {
+        // Balances untouched — release the claim so the reversal can be retried
+        await TransactionModel.updateOne(
+            { _id: original._id },
+            { $unset: { "metadata.reversed": "", "metadata.reversedBy": "" } }
+        ).catch(() => {});
+        throw error;
+    }
 
     const reverseTx = await TransactionModel.create({
         userId: original.userId,
@@ -544,11 +578,6 @@ async function reverseTransaction(
         gemDelta: -original.gemDelta,
         metadata: { originalTransactionId: original._id.toString(), originalType: original.type },
     });
-
-    await TransactionModel.updateOne(
-        { _id: original._id },
-        { $set: { "metadata.reversed": true, "metadata.reversedBy": adminId } }
-    );
 
     return {
         original: { type: original.type, coinDelta: original.coinDelta, gemDelta: original.gemDelta },
