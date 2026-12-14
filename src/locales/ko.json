@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 글로벌",
     "guild.ranking.server": "🏠 이 서버",
     "guild.ranking.page": "페이지 {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "알 수 없음",
+    "guild.ranking.value_quests": "{{quests}} 퀘스트",
     "branch.setup.title": "지부 길드 설립!",
     "branch.setup.desc": "**{{name}}**이(가) 모험가 길드의 지부가 되었습니다.\n`/guild-admin config`로 퀘스트 채널을 설정하세요.",
     "branch.setup.already_exists": "이 서버에는 이미 지부 길드가 있습니다.",

@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Global",
     "guild.ranking.server": "🏠 Este Servidor",
     "guild.ranking.page": "Página {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Desconocido",
+    "guild.ranking.value_quests": "{{quests}} misiones",
     "branch.setup.title": "¡Sucursal del Gremio Establecida!",
     "branch.setup.desc": "**{{name}}** ahora es una sucursal del Gremio de Aventureros.\nUsa `/guild-admin config` para configurar el canal de misiones.",
     "branch.setup.already_exists": "Este servidor ya tiene una sucursal del gremio.",

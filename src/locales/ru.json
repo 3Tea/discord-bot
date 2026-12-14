@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Глобальный",
     "guild.ranking.server": "🏠 Этот сервер",
     "guild.ranking.page": "Страница {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Неизвестно",
+    "guild.ranking.value_quests": "{{quests}} заданий",
     "branch.setup.title": "Филиал Гильдии Основан!",
     "branch.setup.desc": "**{{name}}** теперь является филиалом Гильдии Искателей.\nИспользуйте `/guild-admin config` для настройки канала заданий.",
     "branch.setup.already_exists": "На этом сервере уже есть филиал гильдии.",

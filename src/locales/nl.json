@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Globaal",
     "guild.ranking.server": "🏠 Deze Server",
     "guild.ranking.page": "Pagina {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Onbekend",
+    "guild.ranking.value_quests": "{{quests}} quests",
     "branch.setup.title": "Gildefiliaal Opgericht!",
     "branch.setup.desc": "**{{name}}** is nu een filiaal van het Avonturiersgilde.\nGebruik `/guild-admin config` om het opdrachtkanaal in te stellen.",
     "branch.setup.already_exists": "Deze server heeft al een gildefiliaal.",

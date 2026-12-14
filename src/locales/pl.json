@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Globalny",
     "guild.ranking.server": "🏠 Ten Serwer",
     "guild.ranking.page": "Strona {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Nieznany",
+    "guild.ranking.value_quests": "{{quests}} zadań",
     "branch.setup.title": "Oddział Gildii Założony!",
     "branch.setup.desc": "**{{name}}** jest teraz oddziałem Gildii Poszukiwaczy.\nUżyj `/guild-admin config` aby ustawić kanał zadań.",
     "branch.setup.already_exists": "Ten serwer ma już oddział gildii.",

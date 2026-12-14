@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Global",
     "guild.ranking.server": "🏠 This Server",
     "guild.ranking.page": "Page {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Unknown",
+    "guild.ranking.value_quests": "{{quests}} quests",
     "branch.setup.title": "Branch Guild Established!",
     "branch.setup.desc": "**{{name}}** is now a branch of the Adventurer Guild.\nUse `/guild-admin config` to set quest channel.",
     "branch.setup.already_exists": "This server already has a branch guild.",

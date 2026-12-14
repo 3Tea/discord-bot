@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Global",
     "guild.ranking.server": "🏠 Ce Serveur",
     "guild.ranking.page": "Page {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Inconnu",
+    "guild.ranking.value_quests": "{{quests}} quêtes",
     "branch.setup.title": "Branche de Guilde Établie !",
     "branch.setup.desc": "**{{name}}** est maintenant une branche de la Guilde des Aventuriers.\nUtilisez `/guild-admin config` pour définir le canal de quêtes.",
     "branch.setup.already_exists": "Ce serveur a déjà une branche de guilde.",

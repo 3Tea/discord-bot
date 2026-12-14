@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Küresel",
     "guild.ranking.server": "🏠 Bu Sunucu",
     "guild.ranking.page": "Sayfa {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Bilinmiyor",
+    "guild.ranking.value_quests": "{{quests}} görev",
     "branch.setup.title": "Şube Loncası Kuruldu!",
     "branch.setup.desc": "**{{name}}** artık Maceracı Loncası'nın bir şubesidir.\nGörev kanalını ayarlamak için `/guild-admin config` kullanın.",
     "branch.setup.already_exists": "Bu sunucunun zaten bir şube loncası var.",

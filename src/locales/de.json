@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Global",
     "guild.ranking.server": "🏠 Dieser Server",
     "guild.ranking.page": "Seite {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Unbekannt",
+    "guild.ranking.value_quests": "{{quests}} Quests",
     "branch.setup.title": "Zweigstelle der Gilde gegründet!",
     "branch.setup.desc": "**{{name}}** ist jetzt eine Zweigstelle der Abenteurergilde.\nVerwende `/guild-admin config` um den Quest-Kanal festzulegen.",
     "branch.setup.already_exists": "Dieser Server hat bereits eine Gildenzweigstelle.",

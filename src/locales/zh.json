@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 全球",
     "guild.ranking.server": "🏠 本服务器",
     "guild.ranking.page": "第 {{current}}/{{total}} 页",
+    "guild.ranking.unknown_user": "未知",
+    "guild.ranking.value_quests": "{{quests}} 个任务",
     "branch.setup.title": "分会公会已建立！",
     "branch.setup.desc": "**{{name}}** 现已成为冒险者公会的分会。\n使用 `/guild-admin config` 设置任务频道。",
     "branch.setup.already_exists": "该服务器已有分会公会。",

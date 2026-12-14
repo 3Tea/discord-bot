@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 グローバル",
     "guild.ranking.server": "🏠 このサーバー",
     "guild.ranking.page": "ページ {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "不明",
+    "guild.ranking.value_quests": "{{quests}} クエスト",
     "branch.setup.title": "支部ギルド設立！",
     "branch.setup.desc": "**{{name}}** が冒険者ギルドの支部になりました。\n`/guild-admin config` でクエストチャンネルを設定してください。",
     "branch.setup.already_exists": "このサーバーには既に支部ギルドがあります。",

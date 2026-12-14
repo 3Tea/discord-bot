@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Global",
     "guild.ranking.server": "🏠 Server Ini",
     "guild.ranking.page": "Halaman {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Tidak diketahui",
+    "guild.ranking.value_quests": "{{quests}} quest",
     "branch.setup.title": "Cabang Guild Didirikan!",
     "branch.setup.desc": "**{{name}}** sekarang menjadi cabang Guild Petualang.\nGunakan `/guild-admin config` untuk mengatur channel quest.",
     "branch.setup.already_exists": "Server ini sudah memiliki cabang guild.",

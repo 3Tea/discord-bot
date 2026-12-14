@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Global",
     "guild.ranking.server": "🏠 Este Servidor",
     "guild.ranking.page": "Página {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Desconhecido",
+    "guild.ranking.value_quests": "{{quests}} missões",
     "branch.setup.title": "Filial da Guilda Estabelecida!",
     "branch.setup.desc": "**{{name}}** agora é uma filial da Guilda de Aventureiros.\nUse `/guild-admin config` para definir o canal de missões.",
     "branch.setup.already_exists": "Este servidor já possui uma filial da guilda.",

@@ -1307,6 +1307,8 @@
     "guild.ranking.global": "🌐 Toàn cầu",
     "guild.ranking.server": "🏠 Server này",
     "guild.ranking.page": "Trang {{current}}/{{total}}",
+    "guild.ranking.unknown_user": "Không rõ",
+    "guild.ranking.value_quests": "{{quests}} nhiệm vụ",
     "branch.setup.title": "Chi nhánh Guild đã được thành lập!",
     "branch.setup.desc": "**{{name}}** giờ là chi nhánh của Hội Phiêu Lưu.\nDùng `/guild-admin config` để cài đặt kênh nhiệm vụ.",
     "branch.setup.already_exists": "Server này đã có chi nhánh guild rồi.",
