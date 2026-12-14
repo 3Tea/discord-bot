@@ -7,7 +7,14 @@ import type { SupportedLocale } from "../util/i18n/index";
 import { resolveLocale } from "../util/i18n/locale";
 import { t } from "../util/i18n/t";
 import CombatService from "../services/rpg/combat.service";
-import { buildContinueLeaveRow, cancelCombatTimeout, RUN_TTL, COMBAT_LOCK_TTL } from "../commands/slash/dungeon";
+import {
+    buildContinueLeaveRow,
+    cancelCombatTimeout,
+    RUN_TTL,
+    COMBAT_LOCK_TTL,
+    isForeignRunMessage,
+    replyNotYourRun,
+} from "../commands/slash/dungeon";
 
 export default {
     id: BUTTON_ID.DUNGEON_RUN,
@@ -16,6 +23,11 @@ export default {
         const lockKey = `dungeon_lock:${userId}`;
         const combatKey = `dungeon_combat:${userId}`;
         const runKey = `dungeon_run:${userId}`;
+
+        if (isForeignRunMessage(interaction)) {
+            await replyNotYourRun(interaction);
+            return;
+        }
 
         const locked = await redis.setKeyNX(lockKey, "1", COMBAT_LOCK_TTL);
         if (!locked) {
@@ -34,12 +46,9 @@ export default {
                 return;
             }
 
-            if (state.userId !== userId) {
-                const foreignLocale = await resolveLocale(interaction).catch((): SupportedLocale => "en");
-                await interaction.reply({
-                    content: t(foreignLocale, "common.no_permission"),
-                    flags: MessageFlags.Ephemeral,
-                });
+            const runState = await redis.getJson<DungeonRunState>(runKey);
+            if (state.userId !== userId || isForeignRunMessage(interaction, runState)) {
+                await replyNotYourRun(interaction);
                 return;
             }
 
@@ -49,7 +58,6 @@ export default {
             cancelCombatTimeout(userId);
             await redis.deleteKey(combatKey);
 
-            const runState = await redis.getJson<DungeonRunState>(runKey);
             const locale = (runState?.locale ?? "en") as SupportedLocale;
 
             const embed = new EmbedBuilder()

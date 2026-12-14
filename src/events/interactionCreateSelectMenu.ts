@@ -4,6 +4,18 @@ import client from "../client";
 import { enforceBlocklist } from "../util/blocklist/enforce";
 import { resolveLocale } from "../util/i18n/locale";
 import { t } from "../util/i18n/t";
+import { logger } from "../util/log/logger.mixed";
+
+/** Report a handler failure privately. After deferUpdate(), editReply() would overwrite the public message. */
+async function replyHandlerError(interaction: UserSelectMenuInteraction): Promise<void> {
+    const locale = await resolveLocale(interaction).catch(() => "en" as const);
+    const payload = { content: t(locale, "common.error"), flags: MessageFlags.Ephemeral } as const;
+    if (interaction.replied || interaction.deferred) {
+        await interaction.followUp(payload);
+    } else {
+        await interaction.reply(payload);
+    }
+}
 
 export default {
     name: Events.InteractionCreate,
@@ -15,30 +27,20 @@ export default {
         const handler = client?.selectMenus.get(interaction.customId);
 
         if (!handler) {
-            console.error(`No select menu handler matching ${interaction.customId} was found.`);
+            // May belong to a message component collector — leave it to the collector
+            logger.debug(`No select menu handler matching ${interaction.customId} was found.`);
             return;
         }
 
         try {
             await handler.execute(interaction);
         } catch (error) {
-            console.error(error);
-            const locale = await resolveLocale(interaction).catch(() => "en" as const);
-            const errorMsg = t(locale, "common.error");
-            if (!interaction.replied && !interaction.deferred) {
-                await interaction
-                    .reply({
-                        content: errorMsg,
-                        flags: MessageFlags.Ephemeral,
-                    })
-                    .catch(() => {});
-            } else if (interaction.deferred) {
-                await interaction
-                    .editReply({
-                        content: errorMsg,
-                    })
-                    .catch(() => {});
-            }
+            logger.error(
+                `[select:${interaction.customId}] ${error instanceof Error ? (error.stack ?? error.message) : "Unknown error"}`
+            );
+            await replyHandlerError(interaction).catch(() => {
+                // Interaction expired — nothing more we can do
+            });
         }
     },
 };

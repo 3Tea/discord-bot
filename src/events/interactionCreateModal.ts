@@ -4,9 +4,67 @@ import redis from "../connector/redis";
 import { enforceBlocklist } from "../util/blocklist/enforce";
 import { BUTTON_ID } from "../util/config/button";
 import { FOOTER } from "../util/config";
-import { setCooldown, updatePanel } from "../util/voice/helpers";
+import { renameVoiceChannel, setCooldown, updatePanel, VOICE_RENAME_COOLDOWN_SEC } from "../util/voice/helpers";
+import type { SupportedLocale } from "../util/i18n/index";
 import { resolveLocale } from "../util/i18n/locale";
 import { t } from "../util/i18n/t";
+import { logger } from "../util/log/logger.mixed";
+
+const VOICE_MODAL_IDS: readonly string[] = [BUTTON_ID.VOICE_MODAL_RENAME, BUTTON_ID.VOICE_MODAL_LIMIT];
+const LIMIT_COOLDOWN_SEC = 120;
+
+/** Resolve the caller's owned temp voice channel, or reply with why not and return null. */
+async function resolveOwnedChannel(
+    interaction: ModalSubmitInteraction,
+    locale: SupportedLocale
+): Promise<VoiceChannel | null> {
+    const member = interaction.member as GuildMember;
+    const voiceChannel = member?.voice.channel as VoiceChannel | null;
+    if (!voiceChannel) {
+        await interaction.editReply({ content: t(locale, "voice.not_in_channel") });
+        return null;
+    }
+
+    const ownerId = await redis.getJson(voiceChannel.id);
+    if (ownerId !== interaction.user.id) {
+        await interaction.editReply({ content: t(locale, "voice.not_owner") });
+        return null;
+    }
+    return voiceChannel;
+}
+
+async function handleRename(
+    interaction: ModalSubmitInteraction,
+    voiceChannel: VoiceChannel,
+    locale: SupportedLocale
+): Promise<void> {
+    const name = interaction.fields.getTextInputValue("voice_name_input");
+    // Start the cooldown before the request so a rate-limited rename can't be retried immediately
+    await setCooldown(`setVoiceName:${voiceChannel.id}`, VOICE_RENAME_COOLDOWN_SEC);
+    const outcome = await renameVoiceChannel(voiceChannel, name, locale);
+
+    if (outcome === "done") await updatePanel(voiceChannel, locale);
+    const key = outcome === "done" ? "voice.renamed" : "voice.rename_queued";
+    // The name is user-controlled: never let it ping anyone
+    await interaction.editReply({ content: t(locale, key, { name }), allowedMentions: { parse: [] } });
+}
+
+async function handleLimit(
+    interaction: ModalSubmitInteraction,
+    voiceChannel: VoiceChannel,
+    locale: SupportedLocale
+): Promise<void> {
+    const raw = interaction.fields.getTextInputValue("voice_limit_input");
+    const limit = Number.parseInt(raw, 10);
+    if (Number.isNaN(limit) || limit < 0 || limit > 99) {
+        await interaction.editReply({ content: t(locale, "voice.modal.limit_invalid") });
+        return;
+    }
+    await voiceChannel.setUserLimit(limit, `userLimit to ${limit} ${FOOTER.text}`);
+    await setCooldown(`setUserLimit:${voiceChannel.id}`, LIMIT_COOLDOWN_SEC);
+    await updatePanel(voiceChannel, locale);
+    await interaction.editReply({ content: t(locale, "voice.limit_set", { limit }) });
+}
 
 export default {
     name: Events.InteractionCreate,
@@ -16,58 +74,32 @@ export default {
         if (await enforceBlocklist(interaction)) return;
 
         // Only handle voice modals — other modals (e.g. confession reply) are handled by awaitModalSubmit in their button handlers
-        const voiceModalIds: string[] = [BUTTON_ID.VOICE_MODAL_RENAME, BUTTON_ID.VOICE_MODAL_LIMIT];
-        if (!voiceModalIds.includes(interaction.customId)) return;
+        if (!VOICE_MODAL_IDS.includes(interaction.customId)) return;
 
-        const locale = await resolveLocale(interaction);
-        const member = interaction.member as GuildMember;
-        const voiceChannel = member?.voice.channel as VoiceChannel | null;
-        if (!voiceChannel) {
-            await interaction.reply({
-                content: t(locale, "voice.not_in_channel"),
-                flags: MessageFlags.Ephemeral,
-            });
-            return;
-        }
+        const locale = await resolveLocale(interaction).catch((): SupportedLocale => "en");
 
-        const ownerId = await redis.getJson(voiceChannel.id);
-        if (ownerId !== interaction.user.id) {
-            await interaction.reply({
-                content: t(locale, "voice.not_owner"),
-                flags: MessageFlags.Ephemeral,
-            });
-            return;
-        }
+        try {
+            // Acknowledge first: channel edits can be slow or rate-limited well past Discord's 3s window
+            await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-        switch (interaction.customId) {
-            case BUTTON_ID.VOICE_MODAL_RENAME: {
-                const name = interaction.fields.getTextInputValue("voice_name_input");
-                await voiceChannel.setName(`* ${name}`, `setVoiceName to ${name} ${FOOTER.text}`);
-                await setCooldown(`setVoiceName:${voiceChannel.id}`, 120);
-                await updatePanel(voiceChannel, locale);
-                await interaction.reply({ content: t(locale, "voice.renamed", { name }) });
-                setTimeout(() => interaction.deleteReply().catch(() => {}), 5000);
-                break;
+            const voiceChannel = await resolveOwnedChannel(interaction, locale);
+            if (!voiceChannel) return;
+
+            if (interaction.customId === BUTTON_ID.VOICE_MODAL_RENAME) {
+                await handleRename(interaction, voiceChannel, locale);
+            } else {
+                await handleLimit(interaction, voiceChannel, locale);
             }
-            case BUTTON_ID.VOICE_MODAL_LIMIT: {
-                const raw = interaction.fields.getTextInputValue("voice_limit_input");
-                const limit = parseInt(raw, 10);
-                if (isNaN(limit) || limit < 0 || limit > 99) {
-                    await interaction.reply({
-                        content: t(locale, "voice.modal.limit_invalid"),
-                        flags: MessageFlags.Ephemeral,
-                    });
-                    return;
-                }
-                await voiceChannel.setUserLimit(limit, `userLimit to ${limit} ${FOOTER.text}`);
-                await setCooldown(`setUserLimit:${voiceChannel.id}`, 120);
-                await updatePanel(voiceChannel, locale);
-                await interaction.reply({ content: t(locale, "voice.limit_set", { limit }) });
-                setTimeout(() => interaction.deleteReply().catch(() => {}), 5000);
-                break;
+        } catch (error) {
+            logger.error(
+                `[modal:${interaction.customId}] ${error instanceof Error ? (error.stack ?? error.message) : "Unknown error"}`
+            );
+            const content = t(locale, "common.error");
+            if (interaction.deferred || interaction.replied) {
+                await interaction.editReply({ content }).catch(() => {});
+            } else {
+                await interaction.reply({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
             }
-            default:
-                break;
         }
     },
 };

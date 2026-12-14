@@ -80,6 +80,45 @@ export async function setCooldown(redisKey: string, seconds: number): Promise<vo
 }
 
 /**
+ * Discord allows 2 channel renames per 10 minutes per channel. Spacing renames just over 5 minutes
+ * apart keeps users inside that limit instead of hitting a 429 that discord.js would silently queue
+ * for minutes.
+ */
+export const VOICE_RENAME_COOLDOWN_SEC = 310;
+const RENAME_WAIT_MS = 4_000;
+
+/**
+ * Rename a temp voice channel without blocking the interaction on Discord's rename rate limit.
+ * Resolves "done" once the rename applied, or "queued" if discord.js is still waiting out a rate
+ * limit (the rename then applies later on its own and the panel is refreshed when it does).
+ */
+export async function renameVoiceChannel(
+    voiceChannel: VoiceChannel,
+    name: string,
+    locale: SupportedLocale
+): Promise<"done" | "queued"> {
+    const rename = voiceChannel
+        .setName(`* ${name}`, `setVoiceName to ${name} ${FOOTER.text}`)
+        .then(() => "done" as const);
+
+    let timer: NodeJS.Timeout | undefined;
+    const waited = new Promise<"queued">((resolve) => {
+        timer = setTimeout(() => resolve("queued"), RENAME_WAIT_MS);
+    });
+
+    try {
+        const outcome = await Promise.race([rename, waited]);
+        if (outcome === "queued") {
+            // Refresh the panel once the delayed rename lands; swallow late failures (logged by caller context)
+            rename.then(() => updatePanel(voiceChannel, locale)).catch(() => {});
+        }
+        return outcome;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
  * Build the control panel embed showing owner and status.
  */
 export async function buildPanelEmbed(

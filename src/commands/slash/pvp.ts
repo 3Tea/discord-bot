@@ -2,8 +2,10 @@
 import {
     ActionRowBuilder,
     ButtonBuilder,
+    ButtonInteraction,
     ButtonStyle,
     ChatInputCommandInteraction,
+    ComponentType,
     EmbedBuilder,
     MessageFlags,
     SlashCommandBuilder,
@@ -28,6 +30,8 @@ import { resolveLocale } from "../../util/i18n/locale";
 import { t } from "../../util/i18n/t";
 import type { SupportedLocale } from "../../util/i18n/index";
 import { formatCooldown } from "../../util/date/format";
+import { logger } from "../../util/log/logger.mixed";
+import { BlocklistService } from "../../services/blocklist/blocklist.service";
 
 const ACTION_TIMEOUT_MS = 30_000;
 const CHALLENGE_TIMEOUT_MS = 60_000;
@@ -307,54 +311,74 @@ async function runTurnLoop(
         let collectorDone = false;
 
         try {
-            const collector = msg.createMessageComponentCollector({ time: ACTION_TIMEOUT_MS });
+            const collector = msg.createMessageComponentCollector({
+                componentType: ComponentType.Button,
+                time: ACTION_TIMEOUT_MS,
+            });
 
             await new Promise<void>((resolve) => {
                 collector.on("collect", async (btnInteraction) => {
                     const userId = btnInteraction.user.id;
+                    try {
+                        if (userId !== state.challengerId && userId !== state.defenderId) {
+                            await btnInteraction.reply({
+                                content: t(locale, "pvp.turn.not_yours"),
+                                flags: MessageFlags.Ephemeral,
+                            });
+                            return;
+                        }
 
-                    if (userId !== state.challengerId && userId !== state.defenderId) {
+                        if (submitted.has(userId)) {
+                            await btnInteraction.reply({
+                                content: t(locale, "pvp.turn.already_chosen"),
+                                flags: MessageFlags.Ephemeral,
+                            });
+                            return;
+                        }
+
+                        // Parse action from customId: pvp_{action}:{matchId}
+                        const actionPart = btnInteraction.customId.split(":")[0].replace("pvp_", "");
+
+                        // Validate MP for the specific player
+                        const isChallenger = userId === state.challengerId;
+                        const playerMp = isChallenger ? state.challengerMp : state.defenderMp;
+                        const playerAdvanced = isChallenger ? state.challengerAdvanced : state.defenderAdvanced;
+                        const playerUltUsed = isChallenger ? state.challengerUltimateUsed : state.defenderUltimateUsed;
+
+                        let finalAction = actionPart;
+                        if (actionPart === "skill1" && playerMp < SKILL1_MP_COST) finalAction = "attack";
+                        if (actionPart === "skill2" && playerMp < SKILL2_MP_COST) finalAction = "attack";
+                        if (
+                            actionPart === "ultimate" &&
+                            (playerUltUsed || playerMp < ULTIMATE_MP_COST || !playerAdvanced)
+                        )
+                            finalAction = "attack";
+
+                        submitted.add(userId); // mark before awaiting so a double-click can't submit twice
+                        await PvPService.submitAction(matchId, userId, finalAction).catch((error: unknown) => {
+                            submitted.delete(userId); // auto-defend covers a failed submission
+                            throw error;
+                        });
+
                         await btnInteraction.reply({
-                            content: t(locale, "pvp.turn.not_yours"),
+                            content: t(locale, "pvp.turn.action_locked"),
                             flags: MessageFlags.Ephemeral,
                         });
-                        return;
-                    }
 
-                    if (submitted.has(userId)) {
-                        await btnInteraction.reply({
-                            content: t(locale, "pvp.turn.already_chosen"),
-                            flags: MessageFlags.Ephemeral,
-                        });
-                        return;
-                    }
-
-                    // Parse action from customId: pvp_{action}:{matchId}
-                    const actionPart = btnInteraction.customId.split(":")[0].replace("pvp_", "");
-
-                    // Validate MP for the specific player
-                    const isChallenger = userId === state.challengerId;
-                    const playerMp = isChallenger ? state.challengerMp : state.defenderMp;
-                    const playerAdvanced = isChallenger ? state.challengerAdvanced : state.defenderAdvanced;
-                    const playerUltUsed = isChallenger ? state.challengerUltimateUsed : state.defenderUltimateUsed;
-
-                    let finalAction = actionPart;
-                    if (actionPart === "skill1" && playerMp < SKILL1_MP_COST) finalAction = "attack";
-                    if (actionPart === "skill2" && playerMp < SKILL2_MP_COST) finalAction = "attack";
-                    if (actionPart === "ultimate" && (playerUltUsed || playerMp < ULTIMATE_MP_COST || !playerAdvanced))
-                        finalAction = "attack";
-
-                    await PvPService.submitAction(matchId, userId, finalAction);
-                    submitted.add(userId);
-
-                    await btnInteraction.reply({
-                        content: t(locale, "pvp.turn.action_locked"),
-                        flags: MessageFlags.Ephemeral,
-                    });
-
-                    if (submitted.size >= 2) {
-                        collectorDone = true;
-                        collector.stop("both_submitted");
+                        if (submitted.size >= 2) {
+                            collectorDone = true;
+                            collector.stop("both_submitted");
+                        }
+                    } catch (error) {
+                        logger.error(
+                            `[pvp] action click failed: ${error instanceof Error ? error.message : "Unknown error"}`
+                        );
+                        const payload = { content: t(locale, "common.error"), flags: MessageFlags.Ephemeral } as const;
+                        if (btnInteraction.replied || btnInteraction.deferred) {
+                            await btnInteraction.followUp(payload).catch(() => {});
+                        } else {
+                            await btnInteraction.reply(payload).catch(() => {});
+                        }
                     }
                 });
 
@@ -435,13 +459,13 @@ function buildCombinedActionRows(
 
     const skill1Btn = new ButtonBuilder()
         .setCustomId(`pvp_skill1:${matchId}`)
-        .setLabel("Skill 1")
+        .setLabel(t(locale, "dungeon.btn.skill1_generic"))
         .setEmoji("✨")
         .setStyle(ButtonStyle.Primary);
 
     const skill2Btn = new ButtonBuilder()
         .setCustomId(`pvp_skill2:${matchId}`)
-        .setLabel("Skill 2")
+        .setLabel(t(locale, "dungeon.btn.skill2_generic"))
         .setEmoji("🔥")
         .setStyle(ButtonStyle.Primary);
 
@@ -457,7 +481,7 @@ function buildCombinedActionRows(
     if (hasAdvanced) {
         const ultimateBtn = new ButtonBuilder()
             .setCustomId(`pvp_ultimate:${matchId}`)
-            .setLabel("Ultimate")
+            .setLabel(t(locale, "dungeon.btn.ultimate"))
             .setEmoji("💥")
             .setStyle(ButtonStyle.Danger);
 
@@ -575,35 +599,65 @@ async function handleChallenge(interaction: ChatInputCommandInteraction, locale:
         components: [row],
     });
 
-    // Wait for accept/decline
+    // Wait for accept/decline — only the timeout belongs in this try; match errors are handled separately
+    let btnInteraction: ButtonInteraction;
     try {
-        const btnInteraction = await msg.awaitMessageComponent({
+        btnInteraction = await msg.awaitMessageComponent({
+            componentType: ComponentType.Button,
             filter: (i) => i.user.id === defender.id,
             time: CHALLENGE_TIMEOUT_MS,
         });
-
-        if (btnInteraction.customId.startsWith("pvp_decline")) {
-            const declinedEmbed = new EmbedBuilder()
-                .setDescription(t(locale, "pvp.challenge.declined"))
-                .setColor(0x95a5a6);
-            await btnInteraction.update({ embeds: [declinedEmbed], components: [] });
-            return;
-        }
-
-        // Accepted — create match
-        await btnInteraction.update({
-            embeds: [new EmbedBuilder().setDescription(t(locale, "pvp.challenge.accepted")).setColor(0x2ecc71)],
-            components: [],
-        });
-
-        const matchState = await PvPService.createMatch(challenger.id, defender.id, interaction.channelId, msg.id);
-
-        // Start the turn loop
-        await runTurnLoop(interaction, locale, matchState.matchId);
     } catch {
-        // Timeout
         const timeoutEmbed = new EmbedBuilder().setDescription(t(locale, "pvp.challenge.timeout")).setColor(0x95a5a6);
         await interaction.editReply({ embeds: [timeoutEmbed], components: [] });
+        return;
+    }
+
+    const declinedEmbed = new EmbedBuilder().setDescription(t(locale, "pvp.challenge.declined")).setColor(0x95a5a6);
+    if (btnInteraction.customId.startsWith("pvp_decline")) {
+        await btnInteraction.update({ embeds: [declinedEmbed], components: [] });
+        return;
+    }
+
+    // A blocklisted defender can't accept. The global button dispatcher already notifies them, so
+    // don't touch their interaction here — just close the challenge.
+    const { blocked } = await BlocklistService.isUserBlocked(defender.id).catch(() => ({ blocked: false }));
+    if (blocked) {
+        await interaction.editReply({ embeds: [declinedEmbed], components: [] });
+        return;
+    }
+
+    await btnInteraction.update({
+        embeds: [new EmbedBuilder().setDescription(t(locale, "pvp.challenge.accepted")).setColor(0x2ecc71)],
+        components: [],
+    });
+
+    await runAcceptedMatch(interaction, locale, { challengerId: challenger.id, defenderId: defender.id }, msg.id);
+}
+
+/**
+ * Create the match and play it out. Whatever happens (Discord edit failures, a deleted message,
+ * DB errors in endMatch), the match keys are always released so neither player stays locked in
+ * "already in a match" until the 10-minute TTL.
+ */
+async function runAcceptedMatch(
+    interaction: ChatInputCommandInteraction,
+    locale: SupportedLocale,
+    players: { challengerId: string; defenderId: string },
+    messageId: string
+): Promise<void> {
+    const { challengerId, defenderId } = players;
+    let matchId: string | null = null;
+    try {
+        const matchState = await PvPService.createMatch(challengerId, defenderId, interaction.channelId, messageId);
+        matchId = matchState.matchId;
+        await runTurnLoop(interaction, locale, matchId);
+    } catch (error) {
+        logger.error(`[pvp] match failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+        const errorEmbed = new EmbedBuilder().setDescription(t(locale, "common.error")).setColor(0xed4245);
+        await interaction.editReply({ embeds: [errorEmbed], components: [] }).catch(() => {});
+    } finally {
+        if (matchId) await PvPService.cleanupMatch(matchId, challengerId, defenderId).catch(() => {});
     }
 }
 
