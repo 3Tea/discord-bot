@@ -71,11 +71,15 @@ function generateRewards(template: QuestTemplate, rank: AdventurerRank, rng: () 
     let crate: CrateType | null = null;
     if (rng() < scale.crateChance) {
         const rankIdx = ADVENTURER_RANKS.indexOf(rank);
-        if (rankIdx >= 7)
-            crate = "gold"; // SS+
-        else if (rankIdx >= 4)
-            crate = "silver"; // B-S
-        else crate = "bronze"; // F-A
+        if (rankIdx >= 7) {
+            crate = "gold";
+        } // SS+
+        else if (rankIdx >= 4) {
+            crate = "silver";
+        } // B-S
+        else {
+            crate = "bronze";
+        } // F-A
     }
 
     return { gold, exp, gp, materials, crate };

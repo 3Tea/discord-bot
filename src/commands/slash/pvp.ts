@@ -351,8 +351,9 @@ async function runTurnLoop(
                         if (
                             actionPart === "ultimate" &&
                             (playerUltUsed || playerMp < ULTIMATE_MP_COST || !playerAdvanced)
-                        )
+                        ) {
                             finalAction = "attack";
+                        }
 
                         submitted.add(userId); // mark before awaiting so a double-click can't submit twice
                         await PvPService.submitAction(matchId, userId, finalAction).catch((error: unknown) => {

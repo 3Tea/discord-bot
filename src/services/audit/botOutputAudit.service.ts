@@ -67,8 +67,9 @@ function extractAttachments(payload: unknown): Array<{ url: string; name: string
             const obj = f as Record<string, unknown>;
             const att = obj.attachment;
             const name = typeof obj.name === "string" ? obj.name : "attachment";
-            if (typeof att === "string") out.push({ url: att, name });
-            else if (att && typeof att === "object" && "url" in (att as object)) {
+            if (typeof att === "string") {
+                out.push({ url: att, name });
+            } else if (att && typeof att === "object" && "url" in (att as object)) {
                 const url = (att as { url?: unknown }).url;
                 if (typeof url === "string") out.push({ url, name });
             }

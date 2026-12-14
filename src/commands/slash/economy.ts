@@ -692,18 +692,20 @@ async function handleAdmin(
             const activeDeltaStr = activeDelta >= 0 ? `+${activeDelta}` : String(activeDelta);
 
             const anomalyLines = anomalies.map((a) => {
-                if (a.type === "earning_spike")
+                if (a.type === "earning_spike") {
                     return t(locale, "economy.admin.dashboard.anomaly_earning", {
                         userId: a.userId,
                         value: String(a.value),
                         threshold: String(a.threshold),
                     });
-                if (a.type === "gambling_abuse")
+                }
+                if (a.type === "gambling_abuse") {
                     return t(locale, "economy.admin.dashboard.anomaly_gambling", {
                         userId: a.userId,
                         value: String(a.value),
                         threshold: String(a.threshold),
                     });
+                }
                 return t(locale, "economy.admin.dashboard.anomaly_rob", {
                     userId: a.userId,
                     value: String(a.value),

@@ -60,9 +60,11 @@ userSchema.post("save", (error: CallbackError, doc: IUser, next: (err?: Callback
     if (process.env.NODE_ENV === "development") {
         logger.debug(doc);
     }
-    if (error && "code" in error && (error as Record<string, unknown>).code === 11000)
+    if (error && "code" in error && (error as Record<string, unknown>).code === 11000) {
         next(new Error("This document already exists, please try again"));
-    else next(error);
+    } else {
+        next(error);
+    }
 });
 
 userSchema.set("toJSON", {

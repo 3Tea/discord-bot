@@ -72,7 +72,7 @@ async function pray(userId: string, guildId: string, targetId?: string): Promise
         );
     } catch (error) {
         if (error instanceof MongoServerError && error.code === 11000) {
-            throw new Error("PRAY_COOLDOWN");
+            throw new Error("PRAY_COOLDOWN", { cause: error });
         }
         throw error;
     }
@@ -168,7 +168,7 @@ async function curse(userId: string, guildId: string, targetId?: string): Promis
         );
     } catch (error) {
         if (error instanceof MongoServerError && error.code === 11000) {
-            throw new Error("CURSE_COOLDOWN");
+            throw new Error("CURSE_COOLDOWN", { cause: error });
         }
         throw error;
     }

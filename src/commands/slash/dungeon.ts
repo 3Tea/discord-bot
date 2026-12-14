@@ -1135,12 +1135,14 @@ async function handleTeamMonsterEncounter(
             }),
             ...rewards.memberRewards.flatMap((mr) => {
                 const lines: string[] = [];
-                if (mr.equipDrop)
+                if (mr.equipDrop) {
                     lines.push(
                         `<@${mr.userId}>: ${RARITY_CONFIG[mr.equipDrop.rarity as Rarity].emoji} **${mr.equipDrop.name}**`
                     );
-                if (mr.leveled)
+                }
+                if (mr.leveled) {
                     lines.push(t(locale, "dungeon.levelup", { old: String(mr.oldLevel), new: String(mr.newLevel) }));
+                }
                 if (mr.starReward) lines.push(`<@${mr.userId}>: ${t(locale, "star_drop.found")}`);
                 return lines;
             }),
@@ -1199,10 +1201,11 @@ function buildTeamTreasureLines(
         }),
         ...rewards.memberRewards.flatMap((mr) => {
             const lines: string[] = [];
-            if (mr.equipDrop)
+            if (mr.equipDrop) {
                 lines.push(
                     `<@${mr.userId}>: ${RARITY_CONFIG[mr.equipDrop.rarity as Rarity].emoji} **${mr.equipDrop.name}**`
                 );
+            }
             if (mr.starReward) lines.push(`<@${mr.userId}>: ${t(locale, "star_drop.found")}`);
             return lines;
         }),

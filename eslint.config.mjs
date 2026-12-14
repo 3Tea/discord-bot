@@ -24,6 +24,8 @@ export default tseslint.config(
             "no-var": "error",
             "prefer-const": "error",
             yoda: "error",
+            // Defensive initialisers (e.g. `let charged = false` before a try) are intentional here
+            "no-useless-assignment": "off",
             "@typescript-eslint/no-explicit-any": "warn",
             "@typescript-eslint/no-unused-vars": ["warn", { argsIgnorePattern: "^_", varsIgnorePattern: "^_" }],
         },

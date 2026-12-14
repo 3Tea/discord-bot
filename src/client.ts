@@ -1,3 +1,6 @@
+// Kept as a triple-slash reference so ts-node (start:dev), which only follows imports, sees the
+// Client augmentation (commands/buttons collections).
+// eslint-disable-next-line @typescript-eslint/triple-slash-reference
 /// <reference path="./types/common/discord.d.ts" />
 import { Client, GatewayIntentBits } from "discord.js";
 
