@@ -1,4 +1,3 @@
-import type { GuildMember } from "discord.js";
 import redis from "../../connector/redis";
 import UserEconomyModel from "../../models/userEconomy.model";
 import TransactionModel from "../../models/transaction.model";
@@ -21,14 +20,13 @@ interface BulkResult {
 
 async function distribute(
     guildId: string,
-    members: GuildMember[],
+    userIds: string[],
     amount: number,
     currency: "coin" | "gem",
     adminId: string,
     roleId?: string
 ): Promise<BulkResult> {
     const field = currency === "coin" ? "coin" : "gem";
-    const userIds = members.map((m) => m.id);
 
     const bulkOps = userIds.map((userId) => ({
         updateOne: {
@@ -64,14 +62,13 @@ async function distribute(
 
 async function tax(
     guildId: string,
-    members: GuildMember[],
+    userIds: string[],
     amount: number,
     currency: "coin" | "gem",
     adminId: string,
     roleId?: string
 ): Promise<BulkResult> {
     const field = currency === "coin" ? "coin" : "gem";
-    const userIds = members.map((m) => m.id);
 
     // NOTE: Pre-balances read before bulk update. Under concurrency, transaction log deltas may be approximate.
     const preBalances = await UserEconomyModel.find({ guildId, userId: { $in: userIds } })
