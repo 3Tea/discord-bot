@@ -140,6 +140,11 @@ export default {
             const subcommand = interaction.options.getSubcommand(true);
 
             if (subcommandGroup === "channel-blacklist") {
+                // setDefaultMemberPermissions is only a default that server settings can override.
+                if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+                    await interaction.editReply(t(locale, "common.no_permission"));
+                    return;
+                }
                 await handleChannelBlacklist(interaction, guildId, subcommand, locale);
                 return;
             }

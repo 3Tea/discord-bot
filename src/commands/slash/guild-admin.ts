@@ -181,8 +181,16 @@ export default {
             return;
         }
 
-        await interaction.deferReply();
         const locale = await resolveLocale(interaction).catch((): SupportedLocale => "en");
+
+        // setDefaultMemberPermissions is only a default — server admins can override it per
+        // role/member in Integrations settings. Enforce Administrator on the bot side too.
+        if (!interaction.memberPermissions.has(PermissionFlagsBits.Administrator)) {
+            await interaction.reply({ content: t(locale, "common.no_permission"), flags: MessageFlags.Ephemeral });
+            return;
+        }
+
+        await interaction.deferReply();
         const subcommand = interaction.options.getSubcommand(true);
 
         try {
