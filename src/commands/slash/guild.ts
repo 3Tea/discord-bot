@@ -5,6 +5,7 @@ import {
     ButtonStyle,
     ChatInputCommandInteraction,
     EmbedBuilder,
+    MessageFlags,
     SlashCommandBuilder,
 } from "discord.js";
 import CharacterService from "../../services/rpg/character.service";
@@ -20,7 +21,11 @@ import {
 } from "../../services/rpg/branch.config";
 import { CRATES as RPG_CRATES } from "../../services/rpg/rpg.config";
 import GuildMemberModel from "../../models/guildMember.model";
+import MemberXPModel from "../../models/memberXP.model";
+import UserEconomyModel from "../../models/userEconomy.model";
 import redis from "../../connector/redis";
+import { GUILD_MEMBERS_INTENT } from "../../util/config/index";
+import { logger } from "../../util/log/logger.mixed";
 import { ADVENTURER_RANKS, MAX_ACTIVE_QUESTS, RANK_CONFIG, type AdventurerRank } from "../../services/rpg/guild.config";
 import { CRATES, MATERIALS, type CrateType } from "../../services/rpg/rpg.config";
 import Reply from "../../util/decorator/reply";
@@ -225,6 +230,9 @@ async function handleBoard(interaction: ChatInputCommandInteraction, locale: Sup
         return;
     }
 
+    // Acknowledge before any DB work so the click never hits the 3-second deadline
+    await btnInteraction.deferUpdate();
+
     const questIndex = parseInt(btnInteraction.customId.replace("guild_board_accept_", ""), 10);
     const selectedQuest = quests[questIndex];
 
@@ -234,14 +242,14 @@ async function handleBoard(interaction: ChatInputCommandInteraction, locale: Sup
         const successEmbed = new EmbedBuilder()
             .setDescription(`${t(locale, "guild.board.accept_success")}\n${getQuestDescription(locale, selectedQuest)}`)
             .setColor(0x57f287);
-        await btnInteraction.update({ embeds: [successEmbed], components: [] });
+        await btnInteraction.editReply({ embeds: [successEmbed], components: [] });
     } else {
         const failEmbed = new EmbedBuilder()
             .setDescription(
                 t(locale, "guild.board.full", { current: String(MAX_ACTIVE_QUESTS), max: String(MAX_ACTIVE_QUESTS) })
             )
             .setColor(0xed4245);
-        await btnInteraction.update({ embeds: [failEmbed], components: [] });
+        await btnInteraction.editReply({ embeds: [failEmbed], components: [] });
     }
 }
 
@@ -362,13 +370,16 @@ async function handleQuests(interaction: ChatInputCommandInteraction, locale: Su
         return;
     }
 
+    // Acknowledge before any DB work so the click never hits the 3-second deadline
+    await btnInteraction.deferUpdate();
+
     if (btnInteraction.customId.startsWith("guild_claim_")) {
         const questId = btnInteraction.customId.replace("guild_claim_", "");
         const result = await GuildQuestService.claimQuest(interaction.user.id, questId);
 
         if (!result) {
             const failEmbed = new EmbedBuilder().setDescription(t(locale, "common.error")).setColor(0xed4245);
-            await btnInteraction.update({ embeds: [failEmbed], components: [] });
+            await btnInteraction.editReply({ embeds: [failEmbed], components: [] });
             return;
         }
 
@@ -395,7 +406,7 @@ async function handleQuests(interaction: ChatInputCommandInteraction, locale: Su
         }
 
         const successEmbed = new EmbedBuilder().setDescription(descLines.join("\n")).setColor(0x57f287);
-        await btnInteraction.update({ embeds: [successEmbed], components: [] });
+        await btnInteraction.editReply({ embeds: [successEmbed], components: [] });
     } else if (btnInteraction.customId.startsWith("guild_personal_accept_")) {
         const questIndex = parseInt(btnInteraction.customId.replace("guild_personal_accept_", ""), 10);
         const selectedQuest = personalQuests[questIndex];
@@ -408,7 +419,7 @@ async function handleQuests(interaction: ChatInputCommandInteraction, locale: Su
                     `${t(locale, "guild.board.accept_success")}\n${getQuestDescription(locale, selectedQuest)}`
                 )
                 .setColor(0x57f287);
-            await btnInteraction.update({ embeds: [successEmbed], components: [] });
+            await btnInteraction.editReply({ embeds: [successEmbed], components: [] });
         } else {
             const failEmbed = new EmbedBuilder()
                 .setDescription(
@@ -418,7 +429,7 @@ async function handleQuests(interaction: ChatInputCommandInteraction, locale: Su
                     })
                 )
                 .setColor(0xed4245);
-            await btnInteraction.update({ embeds: [failEmbed], components: [] });
+            await btnInteraction.editReply({ embeds: [failEmbed], components: [] });
         }
     }
 }
@@ -448,11 +459,23 @@ function getTitleKey(type: RankingType): string {
 
 async function fetchServerMemberIds(interaction: ChatInputCommandInteraction, guildId: string): Promise<string[]> {
     const cacheKey = `guild_members:${guildId}`;
-    const cached = (await redis.getJson(cacheKey)) as string[] | null;
+    const cached = await redis.getJson<string[]>(cacheKey);
     if (cached) return cached;
 
-    const members = await interaction.guild!.members.fetch();
-    const ids = members.map((m) => m.id);
+    let ids: string[];
+    if (GUILD_MEMBERS_INTENT && interaction.guild) {
+        const members = await interaction.guild.members.fetch();
+        ids = members.map((m) => m.id);
+    } else {
+        // Without the GuildMembers intent a full member fetch never completes (it times out after 120s).
+        // Approximate "this server" with users who have guild-scoped activity records here.
+        const [xpIds, ecoIds] = await Promise.all([
+            MemberXPModel.distinct("userId", { guildId }),
+            UserEconomyModel.distinct("userId", { guildId }),
+        ]);
+        ids = [...new Set([...xpIds, ...ecoIds])];
+    }
+
     await redis.setJson(cacheKey, ids, 300);
     return ids;
 }
@@ -534,6 +557,7 @@ function formatRankingEntry(
 }
 
 async function getUserPosition(
+    locale: SupportedLocale,
     userId: string,
     type: RankingType,
     serverMemberIds?: string[]
@@ -554,7 +578,7 @@ async function getUserPosition(
         });
         return {
             position: ahead + 1,
-            value: `${RANK_CONFIG[userMember.rank as AdventurerRank].emoji} ${getRankLabel("en", userMember.rank as AdventurerRank)}`,
+            value: `${RANK_CONFIG[userMember.rank as AdventurerRank].emoji} ${getRankLabel(locale, userMember.rank as AdventurerRank)}`,
         };
     }
 
@@ -563,7 +587,10 @@ async function getUserPosition(
             ...filter,
             questsCompleted: { $gt: userMember.questsCompleted },
         });
-        return { position: ahead + 1, value: `${userMember.questsCompleted} quests` };
+        return {
+            position: ahead + 1,
+            value: t(locale, "guild.ranking.value_quests", { quests: String(userMember.questsCompleted) }),
+        };
     }
 
     // gp
@@ -609,24 +636,27 @@ async function buildRankingEmbed(
     data: RankingPage,
     serverMode: boolean
 ): Promise<EmbedBuilder> {
-    const lines: string[] = [];
-
-    for (let i = 0; i < data.entries.length; i++) {
-        const entry = data.entries[i];
-        const position = data.page * RANKING_PAGE_SIZE + i + 1;
-        const username = await interaction.client.users
-            .fetch(entry.userId)
-            .then((u) => u.username)
-            .catch(() => "Unknown");
-        lines.push(formatRankingEntry(locale, type, entry, position, username));
-    }
+    const unknown = t(locale, "guild.ranking.unknown_user");
+    const usernames = await Promise.all(
+        data.entries.map(
+            (entry) =>
+                interaction.client.users.cache.get(entry.userId)?.username ??
+                interaction.client.users
+                    .fetch(entry.userId)
+                    .then((u) => u.username)
+                    .catch(() => unknown)
+        )
+    );
+    const lines = data.entries.map((entry, i) =>
+        formatRankingEntry(locale, type, entry, data.page * RANKING_PAGE_SIZE + i + 1, usernames[i])
+    );
 
     const description = lines.length > 0 ? lines.join("\n") : t(locale, "guild.ranking.empty");
 
     // User's own position
     const serverMemberIds =
         serverMode && interaction.guildId ? await fetchServerMemberIds(interaction, interaction.guildId) : undefined;
-    const userPos = await getUserPosition(interaction.user.id, type, serverMemberIds);
+    const userPos = await getUserPosition(locale, interaction.user.id, type, serverMemberIds);
     const userOnPage = userPos
         ? data.page * RANKING_PAGE_SIZE < userPos.position && userPos.position <= (data.page + 1) * RANKING_PAGE_SIZE
         : false;
@@ -674,6 +704,10 @@ async function handleRanking(interaction: ChatInputCommandInteraction, locale: S
     });
 
     collector.on("collect", async (btnInteraction) => {
+        // Acknowledge first: rebuilding a page does several DB queries and user fetches
+        await btnInteraction.deferUpdate().catch(() => {});
+
+        const previous = { page, serverMode };
         if (btnInteraction.customId === "guild_ranking_prev") {
             page = Math.max(0, page - 1);
         } else if (btnInteraction.customId === "guild_ranking_next") {
@@ -683,14 +717,23 @@ async function handleRanking(interaction: ChatInputCommandInteraction, locale: S
             page = 0;
         }
 
-        serverMemberIds =
-            serverMode && inGuild ? await fetchServerMemberIds(interaction, interaction.guildId!) : undefined;
+        try {
+            serverMemberIds =
+                serverMode && inGuild ? await fetchServerMemberIds(interaction, interaction.guildId!) : undefined;
 
-        data = await fetchRankingPage(type, page, serverMemberIds);
-        embed = await buildRankingEmbed(interaction, locale, type, data, serverMode);
-        const updatedRow = buildRankingButtons(locale, page, data.totalPages, serverMode, inGuild);
+            data = await fetchRankingPage(type, page, serverMemberIds);
+            embed = await buildRankingEmbed(interaction, locale, type, data, serverMode);
+            const updatedRow = buildRankingButtons(locale, page, data.totalPages, serverMode, inGuild);
 
-        await btnInteraction.update({ embeds: [embed], components: [updatedRow] });
+            await btnInteraction.editReply({ embeds: [embed], components: [updatedRow] });
+        } catch (error) {
+            // Roll back so the next click starts from the state the user is still looking at
+            ({ page, serverMode } = previous);
+            logger.error(`[guild:ranking] ${error instanceof Error ? error.message : "Unknown error"}`);
+            await btnInteraction
+                .followUp({ content: t(locale, "common.error"), flags: MessageFlags.Ephemeral })
+                .catch(() => {});
+        }
     });
 
     collector.on("end", () => {

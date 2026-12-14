@@ -20,6 +20,20 @@ import type { SupportedLocale } from "../../util/i18n/index";
 import { descriptionLocales } from "../../util/i18n/commandLocales";
 import GuildNotificationConfigModel, { NotificationType } from "../../models/guildNotificationConfig.model";
 import { invalidateNotificationCache, getNotificationConfig } from "../../services/notification/notificationService";
+import { GUILD_MEMBERS_INTENT } from "../../util/config/index";
+
+/** Notification types driven by member join/leave/update events — these need the GuildMembers intent. */
+const MEMBER_EVENT_TYPES: ReadonlySet<NotificationType> = new Set<NotificationType>([
+    NotificationType.Welcome,
+    NotificationType.Goodbye,
+    NotificationType.Boost,
+    NotificationType.Milestone,
+]);
+
+function intentWarningSuffix(locale: SupportedLocale, type: NotificationType): string {
+    if (GUILD_MEMBERS_INTENT || !MEMBER_EVENT_TYPES.has(type)) return "";
+    return `\n${t(locale, "notification.settings.intent_warning")}`;
+}
 
 export default {
     data: new SlashCommandBuilder()
@@ -207,30 +221,37 @@ export default {
                 await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
                 const types = Object.values(NotificationType);
-                const labels: Record<string, string> = {
-                    welcome: "\uD83D\uDCE5 Welcome",
-                    goodbye: "\uD83D\uDCE4 Goodbye",
-                    level_up: "\u2B06\uFE0F Level Up",
-                    boost: "\uD83D\uDE80 Boost",
-                    milestone: "\uD83C\uDFAF Milestone",
+                const icons: Record<NotificationType, string> = {
+                    welcome: "\uD83D\uDCE5",
+                    goodbye: "\uD83D\uDCE4",
+                    level_up: "\u2B06\uFE0F",
+                    boost: "\uD83D\uDE80",
+                    milestone: "\uD83C\uDFAF",
                 };
 
                 const configs = await Promise.all(types.map((type) => getNotificationConfig(guildId, type)));
                 const lines = types.map((type, i) => {
                     const config = configs[i];
-                    const status = config.enabled ? "\u2705 Enabled" : "\u274C Disabled";
+                    const label = `${icons[type]} ${t(locale, `notification.settings.label.${type}`)}`;
+                    const status = config.enabled
+                        ? `\u2705 ${t(locale, "notification.settings.status_enabled")}`
+                        : `\u274C ${t(locale, "notification.settings.status_disabled")}`;
                     let channel = t(locale, "notification.settings.no_channel");
                     if (config.channelId) {
                         channel = `<#${config.channelId}>`;
                     } else if (type === "level_up" && config.enabled) {
                         channel = t(locale, "notification.settings.current_channel");
                     }
-                    let line = `${labels[type]} \u2014 ${status} \u2192 ${channel}`;
+                    let line = `${label} \u2014 ${status} \u2192 ${channel}`;
                     if (type === "milestone" && config.options?.thresholds?.length) {
                         line += ` (${config.options.thresholds.join(", ")})`;
                     }
                     return line;
                 });
+
+                if (!GUILD_MEMBERS_INTENT) {
+                    lines.push("", t(locale, "notification.settings.intent_warning"));
+                }
 
                 const embed = new EmbedBuilder()
                     .setColor(0x5865f2)
@@ -254,13 +275,15 @@ export default {
                 const config = await GuildNotificationConfigModel.findOneAndUpdate(
                     { guildId, type },
                     [{ $set: { enabled: { $not: "$enabled" } } }],
-                    { returnDocument: "after" }
+                    // Mongoose 9 rejects array (pipeline) updates unless explicitly allowed
+                    { returnDocument: "after", updatePipeline: true }
                 );
                 await invalidateNotificationCache(guildId, type);
 
-                const key = config!.enabled ? "notification.settings.toggled_on" : "notification.settings.toggled_off";
+                const enabled = config?.enabled ?? false;
+                const key = enabled ? "notification.settings.toggled_on" : "notification.settings.toggled_off";
                 await interaction.reply({
-                    content: t(locale, key, { type }),
+                    content: t(locale, key, { type }) + (enabled ? intentWarningSuffix(locale, type) : ""),
                     flags: MessageFlags.Ephemeral,
                 });
                 return;
@@ -291,10 +314,11 @@ export default {
                 await invalidateNotificationCache(guildId, type);
 
                 await interaction.reply({
-                    content: t(locale, "notification.settings.channel_set", {
-                        type,
-                        channel: `<#${channel.id}>`,
-                    }),
+                    content:
+                        t(locale, "notification.settings.channel_set", {
+                            type,
+                            channel: `<#${channel.id}>`,
+                        }) + intentWarningSuffix(locale, type),
                     flags: MessageFlags.Ephemeral,
                 });
                 return;
@@ -327,9 +351,10 @@ export default {
                 await invalidateNotificationCache(guildId, NotificationType.Milestone);
 
                 await interaction.reply({
-                    content: t(locale, "notification.settings.thresholds_set", {
-                        thresholds: thresholds.join(", "),
-                    }),
+                    content:
+                        t(locale, "notification.settings.thresholds_set", {
+                            thresholds: thresholds.join(", "),
+                        }) + intentWarningSuffix(locale, NotificationType.Milestone),
                     flags: MessageFlags.Ephemeral,
                 });
                 return;

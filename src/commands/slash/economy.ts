@@ -11,6 +11,7 @@ import {
     SlashCommandBuilder,
     TextChannel,
 } from "discord.js";
+import type { ButtonInteraction, Message } from "discord.js";
 import redis from "../../connector/redis";
 import CurrencyService from "../../services/economy/currency.service";
 import EconomyAdminService from "../../services/economy/economyAdmin.service";
@@ -22,15 +23,133 @@ import GuildEconomyRewardConfigModel from "../../models/guildEconomyRewardConfig
 import GuildGamblingConfigModel from "../../models/guildGamblingConfig.model";
 import GuildWorkConfigModel from "../../models/guildWorkConfig.model";
 import GuildSocialConfigModel from "../../models/guildSocialConfig.model";
+import UserEconomyModel from "../../models/userEconomy.model";
+import TransactionModel from "../../models/transaction.model";
 import { invalidateRewardConfigCache } from "../../util/economy/activityReward";
+import { GUILD_MEMBERS_INTENT } from "../../util/config/index";
 import { descriptionLocales } from "../../util/i18n/commandLocales";
-import { resolveLocale } from "../../util/i18n/locale";
+import { resolveGuildLocale, resolveLocale } from "../../util/i18n/locale";
 import { t } from "../../util/i18n/t";
+import { logger } from "../../util/log/logger.mixed";
 import type { SupportedLocale } from "../../util/i18n/index";
 import type { SnapshotScope } from "../../models/economySnapshot.model";
 
 function fallbackLocale(): SupportedLocale {
     return "en";
+}
+
+function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : "Unknown error";
+}
+
+// --- Shared helpers ---
+
+type BalanceField = "coin" | "gem";
+
+/**
+ * Admin balance adjustment. Positive amounts go through CurrencyService; negative amounts are applied
+ * atomically with a floor so a balance can never be pushed below 0 (or further below 0 if a legacy
+ * balance is already negative). Returns the delta actually applied and the resulting total.
+ */
+async function adjustBalanceClamped(
+    userId: string,
+    guildId: string,
+    field: BalanceField,
+    amount: number
+): Promise<{ applied: number; total: number }> {
+    if (amount >= 0) {
+        const updated =
+            field === "coin"
+                ? await CurrencyService.addCoin(userId, guildId, amount, "admin", { action: "add-coin" })
+                : await CurrencyService.addGem(userId, guildId, amount, "admin", { action: "add-gem" });
+        return { applied: amount, total: updated[field] };
+    }
+
+    // Ensure the document exists so the pipeline update below always matches
+    await CurrencyService.getBalance(userId, guildId);
+
+    const current = { $ifNull: [`$${field}`, 0] };
+    const before = await UserEconomyModel.findOneAndUpdate(
+        { userId, guildId },
+        [{ $set: { [field]: { $max: [{ $min: [0, current] }, { $add: [current, amount] }] } } }],
+        { returnDocument: "before", updatePipeline: true }
+    ).lean();
+
+    const prev = before?.[field] ?? 0;
+    const total = Math.max(Math.min(0, prev), prev + amount);
+    const applied = total - prev;
+
+    await TransactionModel.create({
+        userId,
+        guildId,
+        type: "admin",
+        coinDelta: field === "coin" ? applied : 0,
+        gemDelta: field === "gem" ? applied : 0,
+        metadata: { action: `add-${field}`, requested: amount },
+    });
+
+    return { applied, total };
+}
+
+type EconomyLogEvent = Parameters<typeof EconomyLogService.shouldLog>[1];
+
+/** Fire-and-forget economy log entry, rendered in the guild's locale (the log channel is shared). */
+function sendEconomyLog(
+    guildId: string,
+    event: EconomyLogEvent,
+    titleKey: string,
+    descKey: string,
+    params: Record<string, string | number>,
+    color: number
+): void {
+    EconomyLogService.shouldLog(guildId, event)
+        .then(async (should) => {
+            if (!should) return;
+            const guildLocale = await resolveGuildLocale(guildId);
+            const logEmbed = new EmbedBuilder()
+                .setTitle(t(guildLocale, titleKey))
+                .setDescription(t(guildLocale, descKey, params))
+                .setColor(color)
+                .setTimestamp();
+            await EconomyLogService.sendLog(guildId, logEmbed);
+        })
+        .catch(() => {});
+}
+
+function buildConfirmRow(
+    locale: SupportedLocale,
+    confirmId: string,
+    cancelId: string
+): ActionRowBuilder<ButtonBuilder> {
+    return new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder().setCustomId(confirmId).setLabel(t(locale, "btn.confirm")).setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId(cancelId).setLabel(t(locale, "btn.cancel")).setStyle(ButtonStyle.Secondary)
+    );
+}
+
+/** Waits up to 30s for the invoking admin to click confirm/cancel. Returns null on timeout. */
+async function awaitConfirmation(message: Message, userId: string): Promise<ButtonInteraction | null> {
+    try {
+        const i = await message.awaitMessageComponent({
+            componentType: ComponentType.Button,
+            time: 30_000,
+            filter: (btn) => btn.user.id === userId,
+        });
+        await i.deferUpdate();
+        return i;
+    } catch {
+        return null;
+    }
+}
+
+async function editWithEmbed(
+    interaction: ChatInputCommandInteraction,
+    description: string,
+    color: number
+): Promise<void> {
+    await interaction
+        .editReply({ embeds: [new EmbedBuilder().setDescription(description).setColor(color)], components: [] })
+        .catch(() => {});
 }
 
 async function handleBalance(
@@ -53,18 +172,16 @@ async function handleBalance(
         case "add-coin": {
             const target = interaction.options.getUser("user", true);
             const amount = interaction.options.getInteger("amount", true);
-            const updated = await CurrencyService.addCoin(target.id, guildId, amount, "admin", {
-                action: "add-coin",
-            });
+            const { applied, total } = await adjustBalanceClamped(target.id, guildId, "coin", amount);
             return new EmbedBuilder()
                 .setDescription(
                     t(locale, "economy.add_coin", {
                         userId: target.id,
-                        amount: amount.toLocaleString(),
-                        total: updated.coin.toLocaleString(),
+                        amount: applied.toLocaleString(),
+                        total: total.toLocaleString(),
                     })
                 )
-                .setColor(amount >= 0 ? 0x57f287 : 0xed4245);
+                .setColor(applied >= 0 ? 0x57f287 : 0xed4245);
         }
         case "set-gem": {
             const target = interaction.options.getUser("user", true);
@@ -79,18 +196,16 @@ async function handleBalance(
         case "add-gem": {
             const target = interaction.options.getUser("user", true);
             const amount = interaction.options.getInteger("amount", true);
-            const updated = await CurrencyService.addGem(target.id, guildId, amount, "admin", {
-                action: "add-gem",
-            });
+            const { applied, total } = await adjustBalanceClamped(target.id, guildId, "gem", amount);
             return new EmbedBuilder()
                 .setDescription(
                     t(locale, "economy.add_gem", {
                         userId: target.id,
-                        amount: amount.toLocaleString(),
-                        total: updated.gem.toLocaleString(),
+                        amount: applied.toLocaleString(),
+                        total: total.toLocaleString(),
                     })
                 )
-                .setColor(amount >= 0 ? 0x57f287 : 0xed4245);
+                .setColor(applied >= 0 ? 0x57f287 : 0xed4245);
         }
         default:
             return new EmbedBuilder().setDescription(t(locale, "common.unknown_subcommand")).setColor(0xed4245);
@@ -118,7 +233,7 @@ async function handleConfig(
                 [...milestones.entries()]
                     .sort(([a], [b]) => Number(a) - Number(b))
                     .map(([lvl, gems]) => `Lv.${lvl} → ${gems} 💎`)
-                    .join("\n") || "None";
+                    .join("\n") || "—";
 
             return new EmbedBuilder()
                 .setTitle(t(locale, "economy.reward_config.title"))
@@ -378,6 +493,155 @@ async function handleConfig(
     }
 }
 
+async function handleReset(
+    interaction: ChatInputCommandInteraction,
+    locale: SupportedLocale,
+    guildId: string
+): Promise<void> {
+    const scope = interaction.options.getString("scope", true) as SnapshotScope;
+    const targetUser = interaction.options.getUser("target");
+    const target = targetUser ? targetUser.id : "server";
+    const targetLabel = targetUser ? `<@${targetUser.id}>` : t(locale, "economy.admin.reset.target_server");
+
+    const affectedCount = await EconomyAdminService.countAffected(guildId, scope, target);
+
+    const confirmEmbed = new EmbedBuilder()
+        .setTitle(t(locale, "economy.admin.reset.confirm_title"))
+        .setDescription(
+            t(locale, "economy.admin.reset.confirm_desc", { scope, target: targetLabel, total: affectedCount })
+        )
+        .setColor(0xfee75c);
+
+    const message = await interaction.editReply({
+        embeds: [confirmEmbed],
+        components: [buildConfirmRow(locale, "reset_confirm", "reset_cancel")],
+    });
+
+    const choice = await awaitConfirmation(message, interaction.user.id);
+    if (!choice) {
+        await editWithEmbed(interaction, t(locale, "economy.admin.reset.timeout"), 0xed4245);
+        return;
+    }
+    if (choice.customId === "reset_cancel") {
+        await editWithEmbed(interaction, t(locale, "economy.admin.reset.cancelled"), 0xed4245);
+        return;
+    }
+
+    // The confirmation wait and the operation are handled separately: a failure here must never be
+    // reported as "timed out", and the admin needs the snapshot ID if balances were already touched.
+    const startedAt = new Date();
+    let result: { snapshotId: string; affectedCount: number };
+    try {
+        result = await EconomyAdminService.resetEconomy(guildId, scope, target, interaction.user.id);
+    } catch (error) {
+        logger.error(`[economy:reset] guild=${guildId} scope=${scope} target=${target}: ${errorMessage(error)}`);
+        const snapshot = await EconomySnapshotModel.findOne({
+            guildId,
+            createdBy: interaction.user.id,
+            createdAt: { $gte: startedAt },
+        })
+            .sort({ createdAt: -1 })
+            .select("snapshotId")
+            .lean()
+            .catch(() => null);
+        const description = snapshot
+            ? t(locale, "economy.admin.reset.failed_snapshot", { snapshotId: snapshot.snapshotId })
+            : t(locale, "common.error");
+        await editWithEmbed(interaction, description, 0xed4245);
+        return;
+    }
+
+    await editWithEmbed(
+        interaction,
+        t(locale, "economy.admin.reset.success", {
+            scope,
+            total: result.affectedCount,
+            snapshotId: result.snapshotId,
+        }),
+        0x57f287
+    );
+
+    sendEconomyLog(
+        guildId,
+        "reset",
+        "economy.log.reset",
+        targetUser ? "economy.log.desc.reset_user" : "economy.log.desc.reset_server",
+        {
+            adminId: interaction.user.id,
+            scope,
+            userId: target,
+            total: result.affectedCount,
+            snapshotId: result.snapshotId,
+        },
+        0xfee75c
+    );
+}
+
+async function handleRollback(
+    interaction: ChatInputCommandInteraction,
+    locale: SupportedLocale,
+    guildId: string
+): Promise<void> {
+    const snapshotId = interaction.options.getString("id", true);
+    const snapshot = await EconomySnapshotModel.findOne({ snapshotId, guildId, restoredAt: null }).lean();
+    if (!snapshot) {
+        await editWithEmbed(interaction, t(locale, "economy.admin.rollback.not_found"), 0xed4245);
+        return;
+    }
+
+    const snapDate = snapshot.createdAt.toISOString().slice(0, 10);
+    const confirmEmbed = new EmbedBuilder()
+        .setTitle(t(locale, "economy.admin.rollback.confirm_title"))
+        .setDescription(
+            t(locale, "economy.admin.rollback.confirm_desc", {
+                snapshotId,
+                scope: snapshot.scope,
+                date: snapDate,
+                total: snapshot.data.length,
+            })
+        )
+        .setColor(0xfee75c);
+
+    const message = await interaction.editReply({
+        embeds: [confirmEmbed],
+        components: [buildConfirmRow(locale, "rb_confirm", "rb_cancel")],
+    });
+
+    const choice = await awaitConfirmation(message, interaction.user.id);
+    if (!choice) {
+        await editWithEmbed(interaction, t(locale, "economy.admin.rollback.timeout"), 0xed4245);
+        return;
+    }
+    if (choice.customId === "rb_cancel") {
+        await editWithEmbed(interaction, t(locale, "economy.admin.rollback.cancelled"), 0xed4245);
+        return;
+    }
+
+    let restoredCount: number;
+    try {
+        ({ restoredCount } = await EconomyAdminService.rollbackSnapshot(snapshotId, guildId));
+    } catch (error) {
+        logger.error(`[economy:rollback] guild=${guildId} snapshot=${snapshotId}: ${errorMessage(error)}`);
+        await editWithEmbed(interaction, t(locale, "common.error"), 0xed4245);
+        return;
+    }
+
+    await editWithEmbed(
+        interaction,
+        t(locale, "economy.admin.rollback.success", { total: restoredCount, scope: snapshot.scope }),
+        0x57f287
+    );
+
+    sendEconomyLog(
+        guildId,
+        "admin_action",
+        "economy.log.admin_action",
+        "economy.log.desc.rollback",
+        { adminId: interaction.user.id, snapshotId, scope: snapshot.scope, total: restoredCount },
+        0xfee75c
+    );
+}
+
 async function handleAdmin(
     interaction: ChatInputCommandInteraction,
     subcommand: string,
@@ -603,19 +867,21 @@ async function handleAdmin(
                     .setColor(0x57f287);
                 await interaction.editReply({ embeds: [embed] });
 
-                EconomyLogService.shouldLog(guildId, "admin_action")
-                    .then((should) => {
-                        if (!should) return;
-                        const logEmbed = new EmbedBuilder()
-                            .setTitle(t("en", "economy.log.admin_action"))
-                            .setDescription(
-                                `Admin <@${interaction.user.id}> reversed transaction \`#${shortId}\` (type: ${result.original.type}, coin: ${result.original.coinDelta}, gem: ${result.original.gemDelta}). Reverse ID: \`#${result.reversedId}\``
-                            )
-                            .setColor(0xfee75c)
-                            .setTimestamp();
-                        EconomyLogService.sendLog(guildId, logEmbed);
-                    })
-                    .catch(() => {});
+                sendEconomyLog(
+                    guildId,
+                    "admin_action",
+                    "economy.log.admin_action",
+                    "economy.log.desc.reverse",
+                    {
+                        adminId: interaction.user.id,
+                        shortId,
+                        type: result.original.type,
+                        coinDelta: result.original.coinDelta,
+                        gemDelta: result.original.gemDelta,
+                        reversedId: result.reversedId,
+                    },
+                    0xfee75c
+                );
             } catch (error) {
                 const msg = error instanceof Error ? error.message : "";
                 let key = "common.error";
@@ -640,19 +906,14 @@ async function handleAdmin(
                 .setColor(0xed4245);
             await interaction.editReply({ embeds: [embed] });
 
-            EconomyLogService.shouldLog(guildId, "freeze")
-                .then((should) => {
-                    if (!should) return;
-                    const logEmbed = new EmbedBuilder()
-                        .setTitle(t("en", "economy.log.freeze"))
-                        .setDescription(
-                            `Admin <@${interaction.user.id}> froze <@${target.id}>'s economy access.${reason ? ` Reason: ${reason}` : ""}`
-                        )
-                        .setColor(0xed4245)
-                        .setTimestamp();
-                    EconomyLogService.sendLog(guildId, logEmbed);
-                })
-                .catch(() => {});
+            sendEconomyLog(
+                guildId,
+                "freeze",
+                "economy.log.freeze",
+                reason ? "economy.log.desc.freeze_reason" : "economy.log.desc.freeze",
+                { adminId: interaction.user.id, userId: target.id, reason },
+                0xed4245
+            );
             return;
         }
 
@@ -674,194 +935,24 @@ async function handleAdmin(
                 .setColor(0x57f287);
             await interaction.editReply({ embeds: [embed] });
 
-            EconomyLogService.shouldLog(guildId, "freeze")
-                .then((should) => {
-                    if (!should) return;
-                    const logEmbed = new EmbedBuilder()
-                        .setTitle(t("en", "economy.log.unfreeze"))
-                        .setDescription(`Admin <@${interaction.user.id}> unfroze <@${target.id}>'s economy access.`)
-                        .setColor(0x57f287)
-                        .setTimestamp();
-                    EconomyLogService.sendLog(guildId, logEmbed);
-                })
-                .catch(() => {});
-            return;
-        }
-
-        case "reset": {
-            const scope = interaction.options.getString("scope", true) as SnapshotScope;
-            const targetUser = interaction.options.getUser("target");
-            const target = targetUser ? targetUser.id : "server";
-            const targetLabel = targetUser ? `<@${targetUser.id}>` : "server";
-
-            const affectedCount = await EconomyAdminService.countAffected(guildId, scope, target);
-
-            const confirmEmbed = new EmbedBuilder()
-                .setTitle(t(locale, "economy.admin.reset.confirm_title"))
-                .setDescription(
-                    t(locale, "economy.admin.reset.confirm_desc", { scope, target: targetLabel, total: affectedCount })
-                )
-                .setColor(0xfee75c);
-
-            const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-                new ButtonBuilder().setCustomId("reset_confirm").setLabel("Confirm").setStyle(ButtonStyle.Danger),
-                new ButtonBuilder().setCustomId("reset_cancel").setLabel("Cancel").setStyle(ButtonStyle.Secondary)
+            sendEconomyLog(
+                guildId,
+                "freeze",
+                "economy.log.unfreeze",
+                "economy.log.desc.unfreeze",
+                { adminId: interaction.user.id, userId: target.id },
+                0x57f287
             );
-
-            const message = await interaction.editReply({ embeds: [confirmEmbed], components: [row] });
-
-            try {
-                const i = await message.awaitMessageComponent({
-                    componentType: ComponentType.Button,
-                    time: 30_000,
-                    filter: (btn) => btn.user.id === interaction.user.id,
-                });
-                await i.deferUpdate();
-
-                if (i.customId === "reset_cancel") {
-                    await i.editReply({
-                        embeds: [
-                            new EmbedBuilder()
-                                .setDescription(t(locale, "economy.admin.reset.cancelled"))
-                                .setColor(0xed4245),
-                        ],
-                        components: [],
-                    });
-                    return;
-                }
-
-                const result = await EconomyAdminService.resetEconomy(guildId, scope, target, interaction.user.id);
-                const successEmbed = new EmbedBuilder()
-                    .setDescription(
-                        t(locale, "economy.admin.reset.success", {
-                            scope,
-                            total: result.affectedCount,
-                            snapshotId: result.snapshotId,
-                        })
-                    )
-                    .setColor(0x57f287);
-                await i.editReply({ embeds: [successEmbed], components: [] });
-
-                EconomyLogService.shouldLog(guildId, "reset")
-                    .then((should) => {
-                        if (!should) return;
-                        const logEmbed = new EmbedBuilder()
-                            .setTitle(t("en", "economy.log.reset"))
-                            .setDescription(
-                                `Admin <@${interaction.user.id}> reset economy. Scope: ${scope}, Target: ${targetLabel}, Affected: ${result.affectedCount}, Snapshot: \`${result.snapshotId}\``
-                            )
-                            .setColor(0xfee75c)
-                            .setTimestamp();
-                        EconomyLogService.sendLog(guildId, logEmbed);
-                    })
-                    .catch(() => {});
-            } catch {
-                await interaction
-                    .editReply({
-                        embeds: [
-                            new EmbedBuilder()
-                                .setDescription(t(locale, "economy.admin.reset.timeout"))
-                                .setColor(0xed4245),
-                        ],
-                        components: [],
-                    })
-                    .catch(() => {});
-            }
             return;
         }
 
-        case "rollback": {
-            const snapshotId = interaction.options.getString("id", true);
-            const snapshot = await EconomySnapshotModel.findOne({ snapshotId, guildId, restoredAt: null }).lean();
-            if (!snapshot) {
-                await interaction.editReply({
-                    embeds: [
-                        new EmbedBuilder()
-                            .setDescription(t(locale, "economy.admin.rollback.not_found"))
-                            .setColor(0xed4245),
-                    ],
-                });
-                return;
-            }
-
-            const snapDate = snapshot.createdAt.toISOString().slice(0, 10);
-            const confirmEmbed = new EmbedBuilder()
-                .setTitle(t(locale, "economy.admin.rollback.confirm_title"))
-                .setDescription(
-                    t(locale, "economy.admin.rollback.confirm_desc", {
-                        snapshotId,
-                        scope: snapshot.scope,
-                        date: snapDate,
-                        total: snapshot.data.length,
-                    })
-                )
-                .setColor(0xfee75c);
-
-            const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-                new ButtonBuilder().setCustomId("rb_confirm").setLabel("Confirm").setStyle(ButtonStyle.Danger),
-                new ButtonBuilder().setCustomId("rb_cancel").setLabel("Cancel").setStyle(ButtonStyle.Secondary)
-            );
-
-            const message = await interaction.editReply({ embeds: [confirmEmbed], components: [row] });
-
-            try {
-                const i = await message.awaitMessageComponent({
-                    componentType: ComponentType.Button,
-                    time: 30_000,
-                    filter: (btn) => btn.user.id === interaction.user.id,
-                });
-                await i.deferUpdate();
-
-                if (i.customId === "rb_cancel") {
-                    await i.editReply({
-                        embeds: [
-                            new EmbedBuilder()
-                                .setDescription(t(locale, "economy.admin.rollback.cancelled"))
-                                .setColor(0xed4245),
-                        ],
-                        components: [],
-                    });
-                    return;
-                }
-
-                const result = await EconomyAdminService.rollbackSnapshot(snapshotId, guildId);
-                const successEmbed = new EmbedBuilder()
-                    .setDescription(
-                        t(locale, "economy.admin.rollback.success", {
-                            total: result.restoredCount,
-                            scope: snapshot.scope,
-                        })
-                    )
-                    .setColor(0x57f287);
-                await i.editReply({ embeds: [successEmbed], components: [] });
-
-                EconomyLogService.shouldLog(guildId, "admin_action")
-                    .then((should) => {
-                        if (!should) return;
-                        const logEmbed = new EmbedBuilder()
-                            .setTitle(t("en", "economy.log.admin_action"))
-                            .setDescription(
-                                `Admin <@${interaction.user.id}> rolled back snapshot \`${snapshotId}\`. Scope: ${snapshot.scope}, Restored: ${result.restoredCount} users.`
-                            )
-                            .setColor(0xfee75c)
-                            .setTimestamp();
-                        EconomyLogService.sendLog(guildId, logEmbed);
-                    })
-                    .catch(() => {});
-            } catch {
-                await interaction
-                    .editReply({
-                        embeds: [
-                            new EmbedBuilder()
-                                .setDescription(t(locale, "economy.admin.rollback.timeout"))
-                                .setColor(0xed4245),
-                        ],
-                        components: [],
-                    })
-                    .catch(() => {});
-            }
+        case "reset":
+            await handleReset(interaction, locale, guildId);
             return;
-        }
+
+        case "rollback":
+            await handleRollback(interaction, locale, guildId);
+            return;
 
         case "log-setup": {
             const channel = interaction.options.getChannel("channel", true) as TextChannel;
@@ -892,17 +983,14 @@ async function handleAdmin(
                 .setColor(0x57f287);
             await interaction.editReply({ embeds: [embed] });
 
-            EconomyLogService.shouldLog(guildId, "admin_action")
-                .then((should) => {
-                    if (!should) return;
-                    const logEmbed = new EmbedBuilder()
-                        .setTitle(t("en", "economy.log.admin_action"))
-                        .setDescription(`Admin <@${interaction.user.id}> set economy log channel to <#${channel.id}>.`)
-                        .setColor(0xfee75c)
-                        .setTimestamp();
-                    EconomyLogService.sendLog(guildId, logEmbed);
-                })
-                .catch(() => {});
+            sendEconomyLog(
+                guildId,
+                "admin_action",
+                "economy.log.admin_action",
+                "economy.log.desc.log_setup",
+                { adminId: interaction.user.id, channelId: channel.id },
+                0xfee75c
+            );
             return;
         }
 
@@ -926,11 +1014,8 @@ async function handleAdmin(
             await EconomyLogConfigModel.updateOne({ guildId }, { $set: { [`thresholds.${setting}`]: updateValue } });
             await EconomyLogService.invalidateConfigCache(guildId);
 
-            const displayValue = booleanSettings.includes(setting)
-                ? value > 0
-                    ? "enabled"
-                    : "disabled"
-                : String(value);
+            let displayValue = String(value);
+            if (booleanSettings.includes(setting)) displayValue = value > 0 ? "✅" : "❌";
             const embed = new EmbedBuilder()
                 .setDescription(t(locale, "economy.admin.log.config_updated", { setting, value: displayValue }))
                 .setColor(0x57f287);
@@ -941,6 +1026,39 @@ async function handleAdmin(
         default:
             await interaction.editReply(t(locale, "common.unknown_subcommand"));
     }
+}
+
+type BulkTargets = { userIds: string[] } | { errorKey: string };
+
+/**
+ * Resolve who a bulk operation applies to.
+ * - With the GuildMembers intent: every non-bot guild member (optionally filtered by role).
+ * - Without it, a full member list can't be fetched (the request never completes), so the target set is
+ *   every user with an economy record in this guild. Role filtering needs member role data, which is
+ *   unavailable without the intent, so it is rejected with an explanation instead of silently using a
+ *   partial cache.
+ */
+async function resolveBulkTargets(
+    interaction: ChatInputCommandInteraction,
+    guildId: string,
+    roleId?: string
+): Promise<BulkTargets> {
+    const guild = interaction.guild;
+    if (!guild) return { errorKey: "common.guild_only" };
+
+    if (GUILD_MEMBERS_INTENT) {
+        const members = await guild.members.fetch();
+        const eligible = [...members.values()].filter((m) => !m.user.bot && (!roleId || m.roles.cache.has(roleId)));
+        return { userIds: eligible.map((m) => m.id) };
+    }
+
+    if (roleId) return { errorKey: "economy.bulk.role_requires_intent" };
+
+    const userIds = await UserEconomyModel.distinct("userId", { guildId });
+    const botId = interaction.client.user.id;
+    return {
+        userIds: userIds.filter((id) => id !== botId && guild.members.cache.get(id)?.user.bot !== true),
+    };
 }
 
 async function handleBulk(
@@ -956,13 +1074,7 @@ async function handleBulk(
 
     const cooldown = await EconomyBulkService.checkCooldown(guildId);
     if (cooldown > 0) {
-        await interaction.editReply({
-            embeds: [
-                new EmbedBuilder()
-                    .setDescription(t(locale, "economy.bulk.cooldown", { seconds: String(cooldown) }))
-                    .setColor(0xed4245),
-            ],
-        });
+        await editWithEmbed(interaction, t(locale, "economy.bulk.cooldown", { seconds: String(cooldown) }), 0xed4245);
         return;
     }
 
@@ -970,108 +1082,91 @@ async function handleBulk(
     const currency = interaction.options.getString("currency", true) as "coin" | "gem";
     const role = interaction.options.getRole("role");
 
-    if (!interaction.guild) return;
-    // WARNING: Fetches all cached members. If GuildMembers intent is enabled, add chunking to prevent OOM.
-    await interaction.guild.members.fetch();
+    const targets = await resolveBulkTargets(interaction, guildId, role?.id);
+    if ("errorKey" in targets) {
+        await editWithEmbed(interaction, t(locale, targets.errorKey), 0xed4245);
+        return;
+    }
+    const { userIds } = targets;
 
-    const allMembers = [...interaction.guild.members.cache.values()].filter((m) => !m.user.bot);
-    const eligible = role ? allMembers.filter((m) => m.roles.cache.has(role.id)) : allMembers;
-
-    if (eligible.length === 0) {
-        await interaction.editReply({
-            embeds: [new EmbedBuilder().setDescription(t(locale, "economy.bulk.no_members")).setColor(0xed4245)],
-        });
+    if (userIds.length === 0) {
+        await editWithEmbed(interaction, t(locale, "economy.bulk.no_members"), 0xed4245);
         return;
     }
 
-    const actionLabel = subcommand === "distribute" ? "Distribute" : "Tax";
-    const targetLabel = role ? `<@&${role.id}>` : "all";
+    const actionLabel = t(locale, `economy.bulk.action.${subcommand}`);
+    const targetLabel = role ? `<@&${role.id}>` : t(locale, "economy.bulk.target_all");
     const currencyLabel = currency === "coin" ? "🪙 coin" : "💎 gem";
+
+    let confirmDesc = t(locale, "economy.bulk.confirm_desc", {
+        action: actionLabel,
+        amount: amount.toLocaleString(),
+        currency: currencyLabel,
+        target: targetLabel,
+        total: userIds.length,
+    });
+    if (!GUILD_MEMBERS_INTENT) confirmDesc += `\n\n${t(locale, "economy.bulk.no_intent_note")}`;
 
     const confirmEmbed = new EmbedBuilder()
         .setTitle(t(locale, "economy.bulk.confirm_title", { action: actionLabel }))
-        .setDescription(
-            t(locale, "economy.bulk.confirm_desc", {
-                action: actionLabel,
-                amount: amount.toLocaleString(),
-                currency: currencyLabel,
-                target: targetLabel,
-                total: eligible.length,
-            })
-        )
+        .setDescription(confirmDesc)
         .setColor(0xfee75c);
 
-    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder().setCustomId("bulk_confirm").setLabel("Confirm").setStyle(ButtonStyle.Danger),
-        new ButtonBuilder().setCustomId("bulk_cancel").setLabel("Cancel").setStyle(ButtonStyle.Secondary)
+    const message = await interaction.editReply({
+        embeds: [confirmEmbed],
+        components: [buildConfirmRow(locale, "bulk_confirm", "bulk_cancel")],
+    });
+
+    const choice = await awaitConfirmation(message, interaction.user.id);
+    if (!choice) {
+        await editWithEmbed(interaction, t(locale, "economy.bulk.timeout"), 0xed4245);
+        return;
+    }
+    if (choice.customId === "bulk_cancel") {
+        await editWithEmbed(interaction, t(locale, "economy.bulk.cancelled"), 0xed4245);
+        return;
+    }
+
+    const roleId = role?.id;
+    let result: { affectedCount: number; totalAmount: number };
+    try {
+        result =
+            subcommand === "distribute"
+                ? await EconomyBulkService.distribute(guildId, userIds, amount, currency, interaction.user.id, roleId)
+                : await EconomyBulkService.tax(guildId, userIds, amount, currency, interaction.user.id, roleId);
+    } catch (error) {
+        logger.error(`[economy:bulk] guild=${guildId} ${subcommand}: ${errorMessage(error)}`);
+        await editWithEmbed(interaction, t(locale, "common.error"), 0xed4245);
+        return;
+    }
+
+    const successKey = subcommand === "distribute" ? "economy.bulk.distribute_success" : "economy.bulk.tax_success";
+    await editWithEmbed(
+        interaction,
+        t(locale, successKey, {
+            amount: amount.toLocaleString(),
+            currency: currencyLabel,
+            total: result.affectedCount,
+        }),
+        0x57f287
     );
 
-    const message = await interaction.editReply({ embeds: [confirmEmbed], components: [row] });
-
-    try {
-        const i = await message.awaitMessageComponent({
-            componentType: ComponentType.Button,
-            time: 30_000,
-            filter: (btn) => btn.user.id === interaction.user.id,
-        });
-        await i.deferUpdate();
-
-        if (i.customId === "bulk_cancel") {
-            await i.editReply({
-                embeds: [new EmbedBuilder().setDescription(t(locale, "economy.bulk.cancelled")).setColor(0xed4245)],
-                components: [],
-            });
-            return;
-        }
-
-        const roleId = role?.id;
-        let result: { affectedCount: number; totalAmount: number };
-        if (subcommand === "distribute") {
-            result = await EconomyBulkService.distribute(
-                guildId,
-                eligible,
-                amount,
-                currency,
-                interaction.user.id,
-                roleId
-            );
-        } else {
-            result = await EconomyBulkService.tax(guildId, eligible, amount, currency, interaction.user.id, roleId);
-        }
-
-        const successKey = subcommand === "distribute" ? "economy.bulk.distribute_success" : "economy.bulk.tax_success";
-        const successEmbed = new EmbedBuilder()
-            .setDescription(
-                t(locale, successKey, {
-                    amount: amount.toLocaleString(),
-                    currency: currencyLabel,
-                    total: result.affectedCount,
-                })
-            )
-            .setColor(0x57f287);
-        await i.editReply({ embeds: [successEmbed], components: [] });
-
-        EconomyLogService.shouldLog(guildId, "bulk_operation")
-            .then((should) => {
-                if (!should) return;
-                const logEmbed = new EmbedBuilder()
-                    .setTitle(t("en", "economy.log.bulk_op"))
-                    .setDescription(
-                        `Admin <@${interaction.user.id}> ran bulk **${subcommand}** of **${amount}** ${currency} to **${result.affectedCount}** members. Total: ${result.totalAmount}. Role: ${role ? `<@&${role.id}>` : "all"}.`
-                    )
-                    .setColor(0xfee75c)
-                    .setTimestamp();
-                EconomyLogService.sendLog(guildId, logEmbed);
-            })
-            .catch(() => {});
-    } catch {
-        await interaction
-            .editReply({
-                embeds: [new EmbedBuilder().setDescription(t(locale, "economy.bulk.timeout")).setColor(0xed4245)],
-                components: [],
-            })
-            .catch(() => {});
-    }
+    sendEconomyLog(
+        guildId,
+        "bulk_operation",
+        "economy.log.bulk_op",
+        role ? "economy.log.desc.bulk_role" : "economy.log.desc.bulk_all",
+        {
+            adminId: interaction.user.id,
+            action: subcommand,
+            amount,
+            currency,
+            affected: result.affectedCount,
+            totalAmount: result.totalAmount,
+            roleId: role?.id ?? "",
+        },
+        0xfee75c
+    );
 }
 
 export default {
@@ -1579,6 +1674,14 @@ export default {
             return;
         }
 
+        // setDefaultMemberPermissions is only a default — server admins can grant the command to anyone
+        // via Integrations overrides. Enforce Administrator on the bot side as well.
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            const locale = await resolveLocale(interaction).catch(fallbackLocale);
+            await interaction.reply({ content: t(locale, "common.no_permission"), flags: MessageFlags.Ephemeral });
+            return;
+        }
+
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
         try {
@@ -1608,9 +1711,12 @@ export default {
             }
 
             await interaction.editReply({ embeds: [embed] });
-        } catch {
+        } catch (error) {
+            logger.error(`[economy] ${errorMessage(error)}`);
             const locale = await resolveLocale(interaction).catch(fallbackLocale);
-            await interaction.editReply(t(locale, "common.error"));
+            await interaction
+                .editReply({ content: t(locale, "common.error"), embeds: [], components: [] })
+                .catch(() => {});
         }
     },
 };
