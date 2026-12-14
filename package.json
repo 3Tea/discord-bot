@@ -12,7 +12,11 @@
     "start": "node ./dist/bin/www.js",
     "start:dev": "nodemon --exec ts-node ./src/bin/www.ts",
     "format": "prettier --write \"src/**/*.ts\"",
-    "format:check": "prettier --check \"src/**/*.ts\""
+    "format:check": "prettier --check \"src/**/*.ts\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
+    "lint:fix": "eslint src --fix",
+    "check:locales": "python3 .github/scripts/check_locales.py"
   },
   "repository": {
     "type": "git",
@@ -43,12 +47,13 @@
     "winston": "^3.19.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^24.19.5",
-    "@typescript-eslint/eslint-plugin": "^8.75.0",
-    "@typescript-eslint/parser": "^8.75.0",
+    "eslint": "^10.17.0",
     "nodemon": "^3.1.14",
     "prettier": "^3.10.3",
     "ts-node": "^10.9.2",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.75.0"
   }
 }
