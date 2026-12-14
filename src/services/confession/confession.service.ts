@@ -1,6 +1,7 @@
 import axios from "axios";
 import {
     ActionRowBuilder,
+    AnyThreadChannel,
     AttachmentBuilder,
     ButtonBuilder,
     ButtonInteraction,
@@ -35,6 +36,7 @@ import { BUTTON_ID } from "../../util/config/button";
 import { logger } from "../../util/log/logger.mixed";
 import { resolveGuildLocale } from "../../util/i18n/locale";
 import { t } from "../../util/i18n/t";
+import type { SupportedLocale } from "../../util/i18n/index";
 import {
     CONFESSION_CONTENT_MAX,
     CONFESSION_COOLDOWN_MAX,
@@ -197,13 +199,14 @@ export async function decrementAudioLimit(userId: string): Promise<void> {
 export function buildPublicConfessionEmbed(
     confessionNumber: number,
     content: string,
-    tag?: string | null
+    tag?: string | null,
+    locale: SupportedLocale = "en"
 ): EmbedBuilder {
     const tagLine = tag ? `[🏷️ ${tag.charAt(0).toUpperCase() + tag.slice(1)}]\n` : "";
     const desc = tagLine + content;
     const embed = new EmbedBuilder()
         .setColor(0x9b59b6)
-        .setTitle(`Anonymous Confession (#${confessionNumber})`)
+        .setTitle(t(locale, "confession.embed.title", { number: confessionNumber }))
         .setDescription(desc.length > CONFESSION_CONTENT_MAX ? desc.slice(0, CONFESSION_CONTENT_MAX) : desc)
         .setTimestamp();
     applyConfessionFooter(embed);
@@ -213,17 +216,18 @@ export function buildPublicConfessionEmbed(
 export function buildVipPublicConfessionEmbed(
     confessionNumber: number,
     content: string,
-    tag?: string | null
+    tag?: string | null,
+    locale: SupportedLocale = "en"
 ): EmbedBuilder {
     const tagLine = tag ? `[🏷️ ${tag.charAt(0).toUpperCase() + tag.slice(1)}]\n` : "";
     const desc = tagLine + content;
     const embed = new EmbedBuilder()
         .setColor(0xf1c40f)
-        .setTitle(`✨ Confession (#${confessionNumber})`)
+        .setTitle(t(locale, "confession.embed.vip_title", { number: confessionNumber }))
         .setDescription(desc.length > CONFESSION_CONTENT_MAX ? desc.slice(0, CONFESSION_CONTENT_MAX) : desc)
         .setTimestamp();
     embed.setFooter({
-        text: "VIP Confession",
+        text: t(locale, "confession.vip_footer"),
         ...(FOOTER.icon ? { iconURL: FOOTER.icon } : {}),
     });
     return embed;
@@ -235,10 +239,12 @@ export function buildReviewConfessionEmbed(params: {
     authorId: string;
     isVip?: boolean;
     tag?: string | null;
+    locale?: SupportedLocale;
 }): EmbedBuilder {
-    const title = params.isVip
-        ? `✨ Confession review (#${params.confessionNumber}) — VIP`
-        : `Confession review (#${params.confessionNumber})`;
+    const locale = params.locale ?? "en";
+    const title = t(locale, params.isVip ? "confession.embed.review_vip_title" : "confession.embed.review_title", {
+        number: params.confessionNumber,
+    });
     const tagLine = params.tag ? `[🏷️ ${params.tag.charAt(0).toUpperCase() + params.tag.slice(1)}]\n` : "";
     const desc = tagLine + params.content;
     const embed = new EmbedBuilder()
@@ -246,7 +252,7 @@ export function buildReviewConfessionEmbed(params: {
         .setTitle(title)
         .setDescription(desc.length > CONFESSION_CONTENT_MAX ? desc.slice(0, CONFESSION_CONTENT_MAX) : desc)
         .addFields({
-            name: "Author (moderators only)",
+            name: t(locale, "confession.embed.review_author"),
             value: `<@${params.authorId}> — \`${params.authorId}\``,
         })
         .setTimestamp();
@@ -257,12 +263,16 @@ export function buildReviewConfessionEmbed(params: {
 export function buildReviewResolvedEmbed(
     kind: "approved" | "rejected",
     confessionNumber: number,
-    contentPreview: string
+    contentPreview: string,
+    locale: SupportedLocale = "en"
 ): EmbedBuilder {
-    const status = kind === "approved" ? "Approved & published" : "Rejected";
+    const status = t(
+        locale,
+        kind === "approved" ? "confession.embed.status_approved" : "confession.embed.status_rejected"
+    );
     const embed = new EmbedBuilder()
         .setColor(kind === "approved" ? 0x2ecc71 : 0xe74c3c)
-        .setTitle(`Confession #${confessionNumber} — ${status}`)
+        .setTitle(t(locale, "confession.embed.resolved_title", { number: confessionNumber, status }))
         .setDescription(contentPreview.slice(0, 500))
         .setTimestamp();
     applyConfessionFooter(embed);
@@ -323,11 +333,11 @@ export async function sendAnonymousConfessionToChannel(
     tag?: string | null
 ): Promise<{ messageId: string } | { error: true }> {
     try {
+        const guildLocale = await resolveGuildLocale(channel.guildId);
         const embed = isVip
-            ? buildVipPublicConfessionEmbed(confessionNumber, content, tag)
-            : buildPublicConfessionEmbed(confessionNumber, content, tag);
+            ? buildVipPublicConfessionEmbed(confessionNumber, content, tag, guildLocale)
+            : buildPublicConfessionEmbed(confessionNumber, content, tag, guildLocale);
         if (audio) {
-            const guildLocale = await resolveGuildLocale(channel.guildId);
             const audioLabel = t(guildLocale, "confession.audio_label");
             const currentDesc = embed.data.description ?? content;
             embed.setDescription(`${audioLabel}\n\n${currentDesc}`);
@@ -480,7 +490,7 @@ export async function approveConfession(interaction: ButtonInteraction): Promise
 
     try {
         await interaction.message.edit({
-            embeds: [buildReviewResolvedEmbed("approved", doc.number, doc.content)],
+            embeds: [buildReviewResolvedEmbed("approved", doc.number, doc.content, await resolveGuildLocale(guildId))],
             components: [],
         });
     } catch (error) {
@@ -516,7 +526,7 @@ export async function rejectConfession(interaction: ButtonInteraction): Promise<
 
     try {
         await interaction.message.edit({
-            embeds: [buildReviewResolvedEmbed("rejected", doc.number, doc.content)],
+            embeds: [buildReviewResolvedEmbed("rejected", doc.number, doc.content, await resolveGuildLocale(guildId))],
             components: [],
         });
     } catch (error) {
@@ -733,92 +743,110 @@ export function buildConfessionReplyModal(
 
 export type ReplyResult =
     | { ok: true; replyNumber: number }
-    | { ok: false; code: "not_found" | "empty" | "insufficient_coin" | "thread_failed" | "send_failed" };
+    | { ok: false; code: "banned"; expiresAt: Date | null }
+    | {
+          ok: false;
+          code: "not_found" | "empty" | "keyword_blocked" | "insufficient_coin" | "thread_failed" | "send_failed";
+      };
 
-export async function handleConfessionReply(params: {
-    confessionMongoId: string;
-    guildId: string;
-    userId: string;
-    content: string;
-    channel: TextChannel;
-    publicMessageId: string;
-    confessionNumber: number;
-}): Promise<ReplyResult> {
-    const { confessionMongoId, guildId, userId, content, channel, publicMessageId, confessionNumber } = params;
+type ReplyFailure = Exclude<ReplyResult, { ok: true }>;
 
-    const trimmed = content.trim();
-    if (trimmed.length === 0) {
-        return { ok: false, code: "empty" };
-    }
+/**
+ * Same moderation gates as /confession submit: confession ban + keyword filter.
+ * Returns a failure result, or null when the reply may proceed.
+ */
+async function checkReplyModeration(guildId: string, userId: string, content: string): Promise<ReplyFailure | null> {
+    const ban = await checkConfessionBan(guildId, userId);
+    if (ban.banned) return { ok: false, code: "banned", expiresAt: ban.expiresAt };
 
+    const blockedKeywords = await getBlockedKeywords(guildId);
+    if (checkKeywordFilter(content, blockedKeywords)) return { ok: false, code: "keyword_blocked" };
+
+    return null;
+}
+
+/** Charge for every reply after the first one. Returns true if coins were deducted. */
+async function chargeReplyIfNeeded(
+    confessionMongoId: string,
+    guildId: string,
+    userId: string,
+    confessionNumber: number
+): Promise<boolean> {
     const existingCount = await ConfessionReplyModel.countDocuments({
         confessionId: confessionMongoId,
         authorId: userId,
     }).exec();
+    if (existingCount === 0) return false;
 
-    if (existingCount > 0) {
+    const CurrencyService = (await import("../../services/economy/currency.service")).default;
+    await CurrencyService.deduct(userId, guildId, CONFESSION_REPLY_COST_COIN, 0, "confession_reply", {
+        confessionNumber,
+    });
+    return true;
+}
+
+async function refundReplyCharge(guildId: string, userId: string, confessionNumber: number): Promise<void> {
+    try {
         const CurrencyService = (await import("../../services/economy/currency.service")).default;
-        try {
-            await CurrencyService.deduct(userId, guildId, CONFESSION_REPLY_COST_COIN, 0, "confession_reply", {
-                confessionNumber,
-            });
-        } catch (error) {
-            const CurrSvc = (await import("../../services/economy/currency.service")).default;
-            if (error instanceof CurrSvc.InsufficientFundsError) {
-                return { ok: false, code: "insufficient_coin" };
-            }
-            throw error;
-        }
+        await CurrencyService.addCoin(userId, guildId, CONFESSION_REPLY_COST_COIN, "confession_refund", {
+            confessionNumber,
+            reason: "reply_failed",
+        });
+    } catch (error) {
+        logger.error(
+            `confession: failed to refund reply charge for ${userId}: ${error instanceof Error ? error.message : String(error)}`
+        );
     }
+}
 
-    const updated = await ConfessionModel.findByIdAndUpdate(
-        confessionMongoId,
-        { $inc: { replyCount: 1 } },
-        { returnDocument: "after" }
-    ).exec();
-    if (!updated) {
-        return { ok: false, code: "not_found" };
-    }
-    const replyNumber = updated.replyCount;
+/** Resolve (or lazily create) the public reply thread for a confession. Returns null on failure. */
+async function resolveReplyThread(params: {
+    confessionMongoId: string;
+    existingThreadId: string | null | undefined;
+    channel: TextChannel;
+    publicMessageId: string;
+    confessionNumber: number;
+    locale: SupportedLocale;
+}): Promise<AnyThreadChannel | null> {
+    const { confessionMongoId, existingThreadId, channel, publicMessageId, confessionNumber, locale } = params;
 
-    let threadId = updated.threadId;
-    if (threadId) {
-        const thread = await channel.threads.fetch(threadId).catch(() => null);
-        if (!thread) {
-            threadId = null;
-        }
-    }
-
-    if (!threadId) {
-        try {
-            const msg = await channel.messages.fetch(publicMessageId).catch(() => null);
-            if (!msg) {
-                return { ok: false, code: "thread_failed" };
-            }
-            const thread = await msg.startThread({
-                name: `Confession #${confessionNumber} — Replies`,
-                autoArchiveDuration: 1440,
-            });
-            threadId = thread.id;
-            await ConfessionModel.findByIdAndUpdate(confessionMongoId, { threadId }).exec();
-        } catch (error) {
-            logger.error(
-                `confession: failed to create reply thread: ${error instanceof Error ? error.message : String(error)}`
-            );
-            return { ok: false, code: "thread_failed" };
-        }
+    if (existingThreadId) {
+        const existing = await channel.threads.fetch(existingThreadId).catch(() => null);
+        if (existing) return existing;
     }
 
     try {
-        const thread = await channel.threads.fetch(threadId!);
-        if (!thread) {
-            return { ok: false, code: "thread_failed" };
-        }
+        const msg = await channel.messages.fetch(publicMessageId).catch(() => null);
+        if (!msg) return null;
+        const thread = await msg.startThread({
+            name: t(locale, "confession.embed.reply_thread", { number: confessionNumber }).slice(0, 100),
+            autoArchiveDuration: 1440,
+        });
+        await ConfessionModel.findByIdAndUpdate(confessionMongoId, { threadId: thread.id }).exec();
+        return thread;
+    } catch (error) {
+        logger.error(
+            `confession: failed to create reply thread: ${error instanceof Error ? error.message : String(error)}`
+        );
+        return null;
+    }
+}
 
+async function postReplyToThread(params: {
+    thread: AnyThreadChannel;
+    confessionMongoId: string;
+    guildId: string;
+    userId: string;
+    content: string;
+    replyNumber: number;
+    locale: SupportedLocale;
+}): Promise<boolean> {
+    const { thread, confessionMongoId, guildId, userId, content, replyNumber, locale } = params;
+    try {
         const replyEmbed = new EmbedBuilder()
             .setColor(0x9b59b6)
-            .setDescription(trimmed)
-            .setFooter({ text: `Anonymous Reply #${replyNumber}` })
+            .setDescription(content)
+            .setFooter({ text: t(locale, "confession.embed.reply_footer", { number: replyNumber }) })
             .setTimestamp();
 
         const replyMsg = await thread.send({ embeds: [replyEmbed] });
@@ -841,13 +869,79 @@ export async function handleConfessionReply(params: {
             guildId,
             authorId: userId,
             replyNumber,
-            content: trimmed,
+            content,
             messageId: replyMsg.id,
         });
-
-        return { ok: true, replyNumber };
+        return true;
     } catch (error) {
         logger.error(`confession: failed to post reply: ${error instanceof Error ? error.message : String(error)}`);
-        return { ok: false, code: "send_failed" };
+        return false;
     }
+}
+
+export async function handleConfessionReply(params: {
+    confessionMongoId: string;
+    guildId: string;
+    userId: string;
+    content: string;
+    channel: TextChannel;
+    publicMessageId: string;
+    confessionNumber: number;
+}): Promise<ReplyResult> {
+    const { confessionMongoId, guildId, userId, content, channel, publicMessageId, confessionNumber } = params;
+
+    const trimmed = content.trim();
+    if (trimmed.length === 0) {
+        return { ok: false, code: "empty" };
+    }
+
+    const moderation = await checkReplyModeration(guildId, userId, trimmed);
+    if (moderation) return moderation;
+
+    let charged: boolean;
+    try {
+        charged = await chargeReplyIfNeeded(confessionMongoId, guildId, userId, confessionNumber);
+    } catch (error) {
+        const CurrSvc = (await import("../../services/economy/currency.service")).default;
+        if (error instanceof CurrSvc.InsufficientFundsError) {
+            return { ok: false, code: "insufficient_coin" };
+        }
+        throw error;
+    }
+
+    const fail = async (code: "not_found" | "thread_failed" | "send_failed"): Promise<ReplyResult> => {
+        if (charged) await refundReplyCharge(guildId, userId, confessionNumber);
+        return { ok: false, code };
+    };
+
+    const updated = await ConfessionModel.findOneAndUpdate(
+        { _id: confessionMongoId, guildId },
+        { $inc: { replyCount: 1 } },
+        { returnDocument: "after" }
+    ).exec();
+    if (!updated) return fail("not_found");
+
+    const locale = await resolveGuildLocale(guildId);
+    const thread = await resolveReplyThread({
+        confessionMongoId,
+        existingThreadId: updated.threadId,
+        channel,
+        publicMessageId,
+        confessionNumber,
+        locale,
+    });
+    if (!thread) return fail("thread_failed");
+
+    const posted = await postReplyToThread({
+        thread,
+        confessionMongoId,
+        guildId,
+        userId,
+        content: trimmed,
+        replyNumber: updated.replyCount,
+        locale,
+    });
+    if (!posted) return fail("send_failed");
+
+    return { ok: true, replyNumber: updated.replyCount };
 }
