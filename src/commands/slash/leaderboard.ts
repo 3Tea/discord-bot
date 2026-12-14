@@ -169,7 +169,7 @@ async function paginateLeaderboard(
     locale: SupportedLocale
 ): Promise<void> {
     const guildId = interaction.guildId!;
-    const guildName = interaction.guild?.name ?? "Server";
+    const guildName = interaction.guild?.name ?? t(locale, "leaderboard.footer_server");
     const usernameCache = new Map<string, string>();
 
     let currentPeriod: LeaderboardPeriod = "all";
