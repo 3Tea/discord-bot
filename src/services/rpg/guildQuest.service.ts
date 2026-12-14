@@ -161,8 +161,7 @@ async function trackProgress(userId: string, action: QuestAction, amount: number
             if (!quest || quest.action !== action) continue;
 
             const key = `guild_quest_progress:${userId}:${questId}`;
-            const current = ((await redis.getJson(key)) as number) ?? 0;
-            await redis.setJson(key, current + amount, QUEST_PROGRESS_TTL);
+            await redis.incrByKey(key, amount, QUEST_PROGRESS_TTL);
         }
     }
 
@@ -196,6 +195,16 @@ async function claimQuest(
     const progress = await getProgress(userId, questId);
     if (progress < quest.target) return null;
 
+    // Claim atomically BEFORE paying: remove the quest only if it is still active. Concurrent
+    // claims (two /guild quests messages) race on this update and only one gets modifiedCount 1.
+    const claimed = await GuildMemberModel.updateOne(
+        { userId, activeQuests: questId },
+        { $pull: { activeQuests: questId }, $inc: { questsCompleted: 1 } }
+    );
+    await redis.deleteKey(`guild_member:${userId}`);
+    if (claimed.modifiedCount !== 1) return null;
+    await redis.deleteKey(`guild_quest_progress:${userId}:${questId}`);
+
     // Award rewards
     await CharacterService.addGold(userId, quest.rewards.gold);
     const levelUp = await CharacterService.addExp(userId, quest.rewards.exp);
@@ -209,11 +218,6 @@ async function claimQuest(
 
     // Add GP and check rank up
     const rankUp = await GuildService.addGP(userId, quest.rewards.gp);
-
-    // Update member: remove quest, increment completed
-    await GuildMemberModel.updateOne({ userId }, { $pull: { activeQuests: questId }, $inc: { questsCompleted: 1 } });
-    await redis.deleteKey(`guild_member:${userId}`);
-    await redis.deleteKey(`guild_quest_progress:${userId}:${questId}`);
 
     // Track meta-quest "complete_quests"
     await trackProgress(userId, "complete_quests", 1);

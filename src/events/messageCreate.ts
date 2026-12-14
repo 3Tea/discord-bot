@@ -1,3 +1,4 @@
+import type { Types } from "mongoose";
 import { Events, Message } from "discord.js";
 
 import MemberXPModel from "../models/memberXP.model";
@@ -16,6 +17,15 @@ import { getNotificationConfig, sendNotification } from "../services/notificatio
 import { buildLevelUpEmbed } from "../services/notification/notificationEmbeds";
 import { NotificationType } from "../models/guildNotificationConfig.model";
 import { resolveGuildLocale } from "../util/i18n/locale";
+
+/**
+ * Atomically raise the stored level. Concurrent XP grants (message + voice tick) that both cross
+ * the same boundary race here; only the one that actually moves the level gets to reward it.
+ */
+async function claimLevelUp(id: Types.ObjectId, newLevel: number): Promise<boolean> {
+    const res = await MemberXPModel.updateOne({ _id: id, level: { $lt: newLevel } }, { $set: { level: newLevel } });
+    return res.modifiedCount === 1;
+}
 
 export default {
     name: Events.MessageCreate,
@@ -87,8 +97,7 @@ export default {
 
             // Check level up
             const newLevel = levelFromXP(updated.xp);
-            if (newLevel > updated.level) {
-                await MemberXPModel.updateOne({ _id: updated._id }, { $set: { level: newLevel } });
+            if (newLevel > updated.level && (await claimLevelUp(updated._id, newLevel))) {
                 await rewardLevelUp(message.author.id, message.guild.id, newLevel);
 
                 // Level-up notification

@@ -24,9 +24,10 @@ export class RedisService {
         this.fallback = new NodeCache({ stdTTL: this.ttl, checkperiod: 60 });
 
         this.client = new Redis(REDIS.REDIS_URL, {
+            // Keep reconnecting forever with capped backoff — never give up (returning null would
+            // strand the process on the in-memory fallback until restart, dropping every cooldown).
             retryStrategy(times) {
-                if (times > 3) return null;
-                return Math.min(times * 100, 1000);
+                return Math.min(times * 200, 5000);
             },
             maxRetriesPerRequest: 3,
             enableOfflineQueue: false,
@@ -161,7 +162,9 @@ export class RedisService {
                 const result = await this.client.set(key, value, "EX", ttl, "NX");
                 return result === "OK";
             } catch {
-                // fall through to in-memory
+                // Fail closed: while Redis is the source of truth, a transient error must not
+                // grant a lock/cooldown from the (empty) in-memory cache.
+                return false;
             }
         }
 
@@ -189,6 +192,22 @@ export class RedisService {
             }
         }
         const current = (this.fallback.get<number>(key) ?? 0) + 1;
+        this.fallback.set(key, current, ttl ?? this.ttl);
+        return current;
+    }
+
+    /** Atomically add `amount` to an integer counter, refreshing its TTL. Returns the new value. */
+    async incrByKey(key: string, amount: number, ttl?: number): Promise<number> {
+        if (this.connected) {
+            try {
+                const val = await this.client.incrby(key, amount);
+                if (ttl) await this.client.expire(key, ttl).catch(() => 0);
+                return val;
+            } catch {
+                // fall through to in-memory
+            }
+        }
+        const current = (this.fallback.get<number>(key) ?? 0) + amount;
         this.fallback.set(key, current, ttl ?? this.ttl);
         return current;
     }

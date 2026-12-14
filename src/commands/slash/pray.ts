@@ -2,7 +2,7 @@ import { ChatInputCommandInteraction, EmbedBuilder, MessageFlags, SlashCommandBu
 import PrayService, { PrayResult } from "../../services/economy/pray.service";
 import Reply from "../../util/decorator/reply";
 import { descriptionLocales } from "../../util/i18n/commandLocales";
-import { resolveLocale } from "../../util/i18n/locale";
+import { resolveGuildLocale, resolveLocale } from "../../util/i18n/locale";
 import { t } from "../../util/i18n/t";
 import type { SupportedLocale } from "../../util/i18n/index";
 import { tryStarDrop } from "../../util/economy/starDrop";
@@ -105,14 +105,22 @@ export default {
             const questTrigger = targetUser ? "pray_target" : "pray";
             await QuestService.trackProgress(userId, guildId, questTrigger).catch(() => {});
             EconomyLogService.shouldLog(guildId, "coin_transaction", result.userReward.coin)
-                .then((should) => {
+                .then(async (should) => {
                     if (!should) return;
-                    const targetSuffix = result.targetId ? ` (target: <@${result.targetId}>)` : "";
+                    const logLocale = await resolveGuildLocale(guildId).catch((): SupportedLocale => "en");
+                    const description = result.targetId
+                        ? t(logLocale, "economy.log.pray_reward_target_desc", {
+                              user: userId,
+                              amount: String(result.userReward.coin),
+                              target: result.targetId,
+                          })
+                        : t(logLocale, "economy.log.pray_reward_desc", {
+                              user: userId,
+                              amount: String(result.userReward.coin),
+                          });
                     const logEmbed = new EmbedBuilder()
-                        .setTitle("Pray Reward")
-                        .setDescription(
-                            `<@${userId}> earned **${result.userReward.coin}** coin from pray${targetSuffix}`
-                        )
+                        .setTitle(t(logLocale, "economy.log.pray_reward"))
+                        .setDescription(description)
                         .setColor(0xffd700)
                         .setTimestamp();
                     EconomyLogService.sendLog(guildId, logEmbed);

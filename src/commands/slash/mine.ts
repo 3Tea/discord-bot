@@ -21,6 +21,26 @@ import { buildPremiumButton } from "../../util/premium/upgradeButton";
 import { TIER_CONFIG } from "../../services/premium/premium.config";
 import QuestService from "../../services/quest/quest.service";
 
+async function replyCooldown(
+    interaction: ChatInputCommandInteraction,
+    locale: SupportedLocale,
+    remaining: number,
+    cooldownMs: number
+): Promise<unknown> {
+    let description = t(locale, "mine.cooldown", { time: WorkService.formatCooldown(remaining) });
+    const isFreeTier = cooldownMs === TIER_CONFIG.free.mineCooldownMs;
+    if (isFreeTier) {
+        const reduced = WorkService.formatCooldown(TIER_CONFIG.star.mineCooldownMs / 1000);
+        description += `\n${t(locale, "premium.cooldown_hint", { reduced })}`;
+    }
+    const embed = new EmbedBuilder().setDescription(description).setColor(0xed4245);
+    if (isFreeTier) {
+        const row = new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(buildPremiumButton(locale));
+        return Reply.embedEditComponents(interaction, embed, [row]);
+    }
+    return Reply.embedEdit(interaction, embed);
+}
+
 export default {
     data: new SlashCommandBuilder()
         .setName("mine")
@@ -49,31 +69,23 @@ export default {
         try {
             const tierConfig = await PremiumService.getConfig(userId);
 
-            // Check cooldown
+            // Claim the cooldown atomically BEFORE mining — concurrent /mine calls race on SET NX
+            // and only the winner mines (premium tier determines duration).
             const cdKey = `mine_cd:${guildId}:${userId}`;
-            const remaining = await redis.ttlKey(cdKey);
-            if (remaining > 0) {
-                let description = t(locale, "mine.cooldown", { time: WorkService.formatCooldown(remaining) });
-                const isFreeTier = tierConfig.mineCooldownMs === TIER_CONFIG.free.mineCooldownMs;
-                if (isFreeTier) {
-                    const reduced = WorkService.formatCooldown(TIER_CONFIG.star.mineCooldownMs / 1000);
-                    description += `\n${t(locale, "premium.cooldown_hint", { reduced })}`;
-                }
-                const embed = new EmbedBuilder().setDescription(description).setColor(0xed4245);
-                if (isFreeTier) {
-                    const row = new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(
-                        buildPremiumButton(locale)
-                    );
-                    return Reply.embedEditComponents(interaction, embed, [row]);
-                }
-                return Reply.embedEdit(interaction, embed);
+            const acquired = await redis.setKeyNX(cdKey, "1", Math.ceil(tierConfig.mineCooldownMs / 1000));
+            if (!acquired) {
+                const remaining = Math.max(await redis.ttlKey(cdKey), 1);
+                return replyCooldown(interaction, locale, remaining, tierConfig.mineCooldownMs);
             }
 
-            // Execute mine
-            const result = await MineService.mine(userId, guildId);
-
-            // Set cooldown
-            await redis.setJson(cdKey, 1, tierConfig.mineCooldownMs / 1000);
+            // Execute mine — release the cooldown if mining itself fails so the user can retry
+            let result: Awaited<ReturnType<typeof MineService.mine>>;
+            try {
+                result = await MineService.mine(userId, guildId);
+            } catch (error) {
+                await redis.deleteKey(cdKey).catch(() => 0);
+                throw error;
+            }
 
             if (result.collapsed) {
                 const embed = new EmbedBuilder()

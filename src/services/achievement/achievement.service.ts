@@ -99,6 +99,77 @@ export async function fetchUserStats(userId: string, guildId: string): Promise<U
     return stats;
 }
 
+// ── Global star-reward dedup ────────────────────────────────────────────────
+
+/** Pseudo guild ID for per-user (cross-server) achievement markers. Never a real snowflake. */
+const GLOBAL_GUILD_ID = "global";
+
+/**
+ * Stars are a global currency, but achievements unlock per guild. Claim a per-user global marker
+ * so each achievement's star reward is paid at most once across all servers. Returns true when
+ * this call should pay the stars.
+ */
+async function claimGlobalStarReward(userId: string, guildId: string, achievementId: string): Promise<boolean> {
+    const res = await UserAchievementModel.updateOne(
+        { userId, guildId: GLOBAL_GUILD_ID, achievementId },
+        {
+            $setOnInsert: {
+                userId,
+                guildId: GLOBAL_GUILD_ID,
+                achievementId,
+                unlockedAt: new Date(),
+                rewardPaid: true,
+            },
+        },
+        { upsert: true }
+    );
+    if (res.upsertedCount !== 1) return false;
+
+    // Legacy: before this marker existed, stars were paid on every per-guild unlock. An older
+    // unlock in another guild means the stars were already paid (fresh rows are concurrent unlocks).
+    const paidBefore = await UserAchievementModel.exists({
+        userId,
+        achievementId,
+        guildId: { $nin: [guildId, GLOBAL_GUILD_ID] },
+        unlockedAt: { $lt: new Date(Date.now() - 60_000) },
+    });
+    return !paidBefore;
+}
+
+/**
+ * Pay an achievement's rewards for a fresh unlock. Coin/gem are per guild; stars are paid only on
+ * the user's first unlock across all servers. Returns the def as actually rewarded (star omitted
+ * when not paid) so the caller reports the true reward. Payment failures are logged, not thrown.
+ */
+async function grantUnlockRewards(userId: string, guildId: string, def: AchievementDef): Promise<AchievementDef> {
+    const meta: Record<string, unknown> = {
+        achievementId: def.id,
+        achievementName: def.nameKey,
+    };
+    const starAmount = def.reward.star ?? 0;
+    let payStar = false;
+    try {
+        payStar = starAmount > 0 && (await claimGlobalStarReward(userId, guildId, def.id));
+
+        const rewardPromises: Promise<unknown>[] = [];
+        if (def.reward.coin && def.reward.coin > 0) {
+            rewardPromises.push(CurrencyService.addCoin(userId, guildId, def.reward.coin, "achievement_reward", meta));
+        }
+        if (def.reward.gem && def.reward.gem > 0) {
+            rewardPromises.push(CurrencyService.addGem(userId, guildId, def.reward.gem, "achievement_reward", meta));
+        }
+        if (payStar) {
+            rewardPromises.push(WalletService.addStar(userId, starAmount, "achievement_reward", meta));
+        }
+        await Promise.all(rewardPromises);
+    } catch (error) {
+        const message = error instanceof Error ? error.message : "Unknown error";
+        logger.error(`Achievement reward payment failed for ${def.id} (user=${userId}): ${message}`);
+    }
+
+    return starAmount > 0 && !payStar ? { ...def, reward: { ...def.reward, star: undefined } } : def;
+}
+
 // ── 2. checkAndUnlock ────────────────────────────────────────────────────────
 
 export async function checkAndUnlock(userId: string, guildId: string): Promise<CheckResult> {
@@ -165,33 +236,7 @@ export async function checkAndUnlock(userId: string, guildId: string): Promise<C
         for (const def of newUnlockDefs) {
             if (!actuallyInserted.has(def.id)) continue;
 
-            actuallyUnlockedDefs.push(def);
-            const meta: Record<string, unknown> = {
-                achievementId: def.id,
-                achievementName: def.nameKey,
-            };
-            try {
-                const rewardPromises: Promise<unknown>[] = [];
-
-                if (def.reward.coin && def.reward.coin > 0) {
-                    rewardPromises.push(
-                        CurrencyService.addCoin(userId, guildId, def.reward.coin, "achievement_reward", meta)
-                    );
-                }
-                if (def.reward.gem && def.reward.gem > 0) {
-                    rewardPromises.push(
-                        CurrencyService.addGem(userId, guildId, def.reward.gem, "achievement_reward", meta)
-                    );
-                }
-                if (def.reward.star && def.reward.star > 0) {
-                    rewardPromises.push(WalletService.addStar(userId, def.reward.star, "achievement_reward", meta));
-                }
-
-                await Promise.all(rewardPromises);
-            } catch (error) {
-                const message = error instanceof Error ? error.message : "Unknown error";
-                logger.error(`Achievement reward payment failed for ${def.id} (user=${userId}): ${message}`);
-            }
+            actuallyUnlockedDefs.push(await grantUnlockRewards(userId, guildId, def));
 
             // Register the new unlock in the local map for accurate status building below
             unlockedMap.set(def.id, now);

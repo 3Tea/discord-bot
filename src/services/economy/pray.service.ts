@@ -35,6 +35,22 @@ const STREAK_MILESTONES = [
     { days: 30, bonusCoin: 500, bonusGem: 5 },
 ] as const;
 
+/**
+ * After the cooldown-claim upsert (returnDocument "before"), a null result means the doc was just
+ * inserted by an upsert. A conflicting active cooldown surfaces as E11000 instead (unique index on
+ * userId+guildId), but double-check that the stored timestamp is ours before granting the action.
+ */
+async function claimedByInsert(
+    userId: string,
+    guildId: string,
+    field: "lastPray" | "lastCurse",
+    now: Date
+): Promise<boolean> {
+    const existing = await UserEconomyModel.findOne({ userId, guildId }).lean();
+    const value = existing?.[field];
+    return value instanceof Date && value.getTime() === now.getTime();
+}
+
 async function pray(userId: string, guildId: string, targetId?: string): Promise<PrayResult> {
     const now = new Date();
     const startOfToday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
@@ -61,13 +77,9 @@ async function pray(userId: string, guildId: string, targetId?: string): Promise
         throw error;
     }
 
-    // If preUpdate is null, it was an upsert (new doc) OR the filter didn't match.
-    // Check if doc exists with lastPray >= startOfToday (cooldown active).
-    if (!preUpdate) {
-        const existing = await UserEconomyModel.findOne({ userId, guildId });
-        if (existing && existing.lastPray && existing.lastPray >= startOfToday) {
-            throw new Error("PRAY_COOLDOWN");
-        }
+    // preUpdate is null when this call inserted the doc (first-ever pray in this guild) — allowed.
+    if (!preUpdate && !(await claimedByInsert(userId, guildId, "lastPray", now))) {
+        throw new Error("PRAY_COOLDOWN");
     }
 
     // Use pre-update doc for streak calculation (defaults for new users)
@@ -161,12 +173,9 @@ async function curse(userId: string, guildId: string, targetId?: string): Promis
         throw error;
     }
 
-    // If preUpdate is null, check if cooldown is active (doc exists with lastCurse >= startOfToday)
-    if (!preUpdate) {
-        const existing = await UserEconomyModel.findOne({ userId, guildId });
-        if (existing && existing.lastCurse && existing.lastCurse >= startOfToday) {
-            throw new Error("CURSE_COOLDOWN");
-        }
+    // preUpdate is null when this call inserted the doc (first-ever curse in this guild) — allowed.
+    if (!preUpdate && !(await claimedByInsert(userId, guildId, "lastCurse", now))) {
+        throw new Error("CURSE_COOLDOWN");
     }
 
     const isTargeted = targetId !== undefined;

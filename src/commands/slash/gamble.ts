@@ -19,13 +19,14 @@ import GamblingService from "../../services/economy/gambling.service";
 import GuildGamblingConfigModel, { IGuildGamblingConfig } from "../../models/guildGamblingConfig.model";
 import Reply from "../../util/decorator/reply";
 import { descriptionLocales } from "../../util/i18n/commandLocales";
-import { resolveLocale } from "../../util/i18n/locale";
+import { resolveGuildLocale, resolveLocale } from "../../util/i18n/locale";
 import { t } from "../../util/i18n/t";
 import type { SupportedLocale } from "../../util/i18n/index";
 import EconomyAdminService from "../../services/economy/economyAdmin.service";
 import QuestService from "../../services/quest/quest.service";
 import EconomyLogService from "../../services/economy/economyLog.service";
 import { logger } from "../../util/log/logger.mixed";
+import { FOOTER } from "../../util/config/index";
 
 const CONFIG_CACHE_TTL = 300;
 const GAMBLE_COOLDOWN = 30; // seconds
@@ -42,6 +43,35 @@ const CUSTOM_ID = {
 } as const;
 
 type GameType = "coinflip" | "slots" | "dice";
+
+/** Thrown by playGame when the per-user gamble cooldown is still active. */
+class GambleCooldownError extends Error {
+    constructor(public readonly seconds: number) {
+        super("GAMBLE_COOLDOWN");
+        this.name = "GambleCooldownError";
+    }
+}
+
+function logGamblingWin(guildId: string, userId: string, payout: number, game: GameType): void {
+    EconomyLogService.shouldLog(guildId, "gambling_win", payout)
+        .then(async (should) => {
+            if (!should) return;
+            const logLocale = await resolveGuildLocale(guildId).catch((): SupportedLocale => "en");
+            const logEmbed = new EmbedBuilder()
+                .setTitle(t(logLocale, "economy.log.gambling_win"))
+                .setDescription(
+                    t(logLocale, "economy.log.gambling_win_desc", {
+                        user: userId,
+                        amount: payout.toLocaleString(),
+                        game: t(logLocale, `gamble.${game}.title`),
+                    })
+                )
+                .setColor(0x57f287)
+                .setTimestamp();
+            EconomyLogService.sendLog(guildId, logEmbed);
+        })
+        .catch(() => {});
+}
 
 async function getGamblingConfig(guildId: string): Promise<IGuildGamblingConfig> {
     const cacheKey = `gambling_config:${guildId}`;
@@ -73,12 +103,23 @@ async function playGame(params: PlayGameParams): Promise<EmbedBuilder> {
     const { game, bet, diceMode, userId, guildId, locale } = params;
     const cdKey = `gamble_cd:${guildId}:${userId}`;
 
-    // Deduct bet — throws InsufficientFundsError if balance too low
-    await CurrencyService.deduct(userId, guildId, bet, 0, "gambling", {
-        game,
-        bet,
-        phase: "deduct",
-    });
+    // Claim the cooldown atomically BEFORE deducting — concurrent plays race on SET NX and only
+    // the winner proceeds.
+    if (!(await redis.setKeyNX(cdKey, "1", GAMBLE_COOLDOWN))) {
+        throw new GambleCooldownError(Math.max(await redis.ttlKey(cdKey), 1));
+    }
+
+    // Deduct bet — throws InsufficientFundsError if balance too low (cooldown released: no play happened)
+    try {
+        await CurrencyService.deduct(userId, guildId, bet, 0, "gambling", {
+            game,
+            bet,
+            phase: "deduct",
+        });
+    } catch (error) {
+        await redis.deleteKey(cdKey).catch(() => 0);
+        throw error;
+    }
 
     let embed: EmbedBuilder;
 
@@ -96,17 +137,7 @@ async function playGame(params: PlayGameParams): Promise<EmbedBuilder> {
                     payout,
                 });
                 await QuestService.trackProgress(userId, guildId, "gamble_win").catch(() => {});
-                EconomyLogService.shouldLog(guildId, "gambling_win", payout)
-                    .then((should) => {
-                        if (!should) return;
-                        const logEmbed = new EmbedBuilder()
-                            .setTitle("Gambling Win")
-                            .setDescription(`<@${userId}> won **${payout.toLocaleString()}** coin on coinflip`)
-                            .setColor(0x57f287)
-                            .setTimestamp();
-                        EconomyLogService.sendLog(guildId, logEmbed);
-                    })
-                    .catch(() => {});
+                logGamblingWin(guildId, userId, payout, "coinflip");
             }
 
             const resultText =
@@ -141,17 +172,7 @@ async function playGame(params: PlayGameParams): Promise<EmbedBuilder> {
                     payout,
                 });
                 await QuestService.trackProgress(userId, guildId, "gamble_win").catch(() => {});
-                EconomyLogService.shouldLog(guildId, "gambling_win", payout)
-                    .then((should) => {
-                        if (!should) return;
-                        const logEmbed = new EmbedBuilder()
-                            .setTitle("Gambling Win")
-                            .setDescription(`<@${userId}> won **${payout.toLocaleString()}** coin on slots`)
-                            .setColor(0x57f287)
-                            .setTimestamp();
-                        EconomyLogService.sendLog(guildId, logEmbed);
-                    })
-                    .catch(() => {});
+                logGamblingWin(guildId, userId, payout, "slots");
             }
 
             const comboText = t(locale, `gamble.slots.combo.${result.combo}`);
@@ -198,17 +219,7 @@ async function playGame(params: PlayGameParams): Promise<EmbedBuilder> {
                     payout,
                 });
                 await QuestService.trackProgress(userId, guildId, "gamble_win").catch(() => {});
-                EconomyLogService.shouldLog(guildId, "gambling_win", payout)
-                    .then((should) => {
-                        if (!should) return;
-                        const logEmbed = new EmbedBuilder()
-                            .setTitle("Gambling Win")
-                            .setDescription(`<@${userId}> won **${payout.toLocaleString()}** coin on dice`)
-                            .setColor(0x57f287)
-                            .setTimestamp();
-                        EconomyLogService.sendLog(guildId, logEmbed);
-                    })
-                    .catch(() => {});
+                logGamblingWin(guildId, userId, payout, "dice");
             }
 
             const modeText = mode === "high" ? t(locale, "gamble.dice.high") : t(locale, "gamble.dice.low");
@@ -232,9 +243,6 @@ async function playGame(params: PlayGameParams): Promise<EmbedBuilder> {
             embed = new EmbedBuilder().setDescription(t(locale, "common.unknown_subcommand")).setColor(0xed4245);
         }
     }
-
-    // Set cooldown
-    await redis.setJson(cdKey, 1, GAMBLE_COOLDOWN);
 
     return embed;
 }
@@ -347,8 +355,21 @@ function buildChangeBetModal(locale: SupportedLocale): ModalBuilder {
 
 // --- validateAndReplay: shared validation + play + update logic for collector ---
 
+/** Edits the gamble message through the component interaction's own (fresh) token. */
+type EditMessage = (options: {
+    embeds: EmbedBuilder[];
+    components: ActionRowBuilder<MessageActionRowComponentBuilder>[];
+}) => Promise<unknown>;
+
+function withFooter(embed: EmbedBuilder): EmbedBuilder {
+    if (!embed.data.footer && FOOTER.text) {
+        embed.setFooter({ text: FOOTER.text, iconURL: FOOTER.icon });
+    }
+    return embed;
+}
+
 interface ReplayContext {
-    interaction: ChatInputCommandInteraction;
+    edit: EditMessage;
     userId: string;
     guildId: string;
     locale: SupportedLocale;
@@ -366,10 +387,6 @@ type ReplayResult =
     | { status: "error" };
 
 async function validateAndReplay(ctx: ReplayContext): Promise<ReplayResult> {
-    const cdKey = `gamble_cd:${ctx.guildId}:${ctx.userId}`;
-    const remaining = await redis.ttlKey(cdKey);
-    if (remaining > 0) return { status: "cooldown", seconds: remaining };
-
     if (await EconomyAdminService.isFrozen(ctx.userId, ctx.guildId)) return { status: "frozen" };
 
     const config = await getGamblingConfig(ctx.guildId);
@@ -388,9 +405,10 @@ async function validateAndReplay(ctx: ReplayContext): Promise<ReplayResult> {
             locale: ctx.locale,
         });
         const components = buildReplayComponents(ctx.currentGame, ctx.currentDiceMode, ctx.locale);
-        await Reply.embedEditComponents(ctx.interaction, embed, components);
+        await ctx.edit({ embeds: [withFooter(embed)], components });
         return { status: "ok", bet };
     } catch (error) {
+        if (error instanceof GambleCooldownError) return { status: "cooldown", seconds: error.seconds };
         if (error instanceof CurrencyService.InsufficientFundsError) {
             const balance = await CurrencyService.getBalance(ctx.userId, ctx.guildId);
             return { status: "insufficient", balance: balance.coin };
@@ -513,16 +531,6 @@ export default {
                 return Reply.embedEdit(interaction, embed);
             }
 
-            // Check cooldown
-            const cdKey = `gamble_cd:${guildId}:${userId}`;
-            const remaining = await redis.ttlKey(cdKey);
-            if (remaining > 0) {
-                const embed = new EmbedBuilder()
-                    .setDescription(t(locale, "gamble.cooldown", { seconds: String(remaining) }))
-                    .setColor(0xed4245);
-                return Reply.embedEdit(interaction, embed);
-            }
-
             // --- Closure state for replay ---
             let currentGame: GameType = subcommand as GameType;
             let currentBet = initialBet;
@@ -602,7 +610,7 @@ export default {
                         currentBet = newBet;
 
                         const result = await validateAndReplay({
-                            interaction,
+                            edit: (options) => submitted.editReply(options),
                             userId,
                             guildId,
                             locale,
@@ -643,7 +651,7 @@ export default {
                     await i.deferUpdate();
 
                     const result = await validateAndReplay({
-                        interaction,
+                        edit: (options) => i.editReply(options),
                         userId,
                         guildId,
                         locale,
@@ -660,9 +668,19 @@ export default {
             });
 
             collector.on("end", async () => {
-                await interaction.editReply({ components: [] }).catch(() => {});
+                // Edit via the message itself: the slash token expires after 15 min of replays.
+                await message
+                    .edit({ components: [] })
+                    .catch(() => interaction.editReply({ components: [] }))
+                    .catch(() => {});
             });
         } catch (error) {
+            if (error instanceof GambleCooldownError) {
+                const embed = new EmbedBuilder()
+                    .setDescription(t(locale, "gamble.cooldown", { seconds: String(error.seconds) }))
+                    .setColor(0xed4245);
+                return Reply.embedEdit(interaction, embed);
+            }
             if (error instanceof CurrencyService.InsufficientFundsError) {
                 const balance = await CurrencyService.getBalance(userId, guildId);
                 const embed = new EmbedBuilder()

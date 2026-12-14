@@ -78,42 +78,96 @@ export interface TrackResult {
     allComplete?: boolean;
 }
 
+/**
+ * Atomically advance one quest by 1. Returns the updated quest list, or null when no
+ * matching quest could be advanced (none matches, or a concurrent call already filled it).
+ */
+async function incrementQuest(userId: string, date: string, entry: IQuestProgress): Promise<IQuestProgress[] | null> {
+    const updated = await UserQuestModel.findOneAndUpdate(
+        {
+            userId,
+            date,
+            quests: { $elemMatch: { questId: entry.questId, completed: false, progress: { $lt: entry.target } } },
+        },
+        { $inc: { "quests.$.progress": 1 } },
+        { returnDocument: "after" }
+    ).lean();
+    return updated ? updated.quests : null;
+}
+
+/**
+ * Flip a filled quest to completed exactly once and pay its coin reward.
+ * The guarded update makes concurrent callers race on the flip — only the winner pays.
+ */
+async function completeQuest(
+    userId: string,
+    guildId: string,
+    date: string,
+    entry: IQuestProgress
+): Promise<TrackResult["questCompleted"]> {
+    const template = getQuestTemplate(entry.questId);
+    if (!template) return undefined;
+
+    const flipped = await UserQuestModel.updateOne(
+        { userId, date, quests: { $elemMatch: { questId: entry.questId, completed: false } } },
+        { $set: { "quests.$.completed": true } }
+    );
+    if (flipped.modifiedCount !== 1) return undefined;
+
+    const tier = await PremiumService.getTier(userId);
+    const coinReward = getQuestCoinReward(template.difficulty, tier);
+    await CurrencyService.addCoin(userId, guildId, coinReward, "quest_reward", {
+        questId: entry.questId,
+        difficulty: template.difficulty,
+    });
+    await UserQuestModel.updateOne(
+        { userId, date, "quests.questId": entry.questId },
+        { $set: { "quests.$.rewardPaid": true } }
+    );
+
+    return { name: template.nameKey, reward: coinReward };
+}
+
+function findOpenQuest(quests: IQuestProgress[], trigger: string): IQuestProgress | undefined {
+    return quests.find((q) => {
+        if (q.completed || q.progress >= q.target) return false;
+        const template = getQuestTemplate(q.questId);
+        return template ? template.triggers.includes(trigger) : false;
+    });
+}
+
 async function trackProgress(userId: string, guildId: string, trigger: string): Promise<TrackResult | null> {
     const doc = await getOrCreateToday(userId);
     const date = getTodayDateKey();
 
-    const questEntry = doc.quests.find((q) => {
-        if (q.completed) return false;
-        const template = getQuestTemplate(q.questId);
-        if (!template) return false;
-        return template.triggers.includes(trigger);
-    });
+    // Retry once with a fresh read if a concurrent call filled the quest we targeted,
+    // so the event can still count toward another quest with the same trigger.
+    let quests: IQuestProgress[] = doc.quests;
+    let updatedQuests: IQuestProgress[] | null = null;
+    let advanced: IQuestProgress | undefined;
+    for (let attempt = 0; attempt < 2 && !updatedQuests; attempt++) {
+        advanced = findOpenQuest(quests, trigger);
+        if (!advanced) return null;
+        updatedQuests = await incrementQuest(userId, date, advanced);
+        if (!updatedQuests) {
+            const fresh = await UserQuestModel.findOne({ userId, date }).lean();
+            if (!fresh) return null;
+            quests = fresh.quests;
+        }
+    }
+    if (!updatedQuests || !advanced) return null;
 
-    if (!questEntry) return null;
-
-    const template = getQuestTemplate(questEntry.questId)!;
-
-    questEntry.progress = Math.min(questEntry.progress + 1, questEntry.target);
-
+    const questId = advanced.questId;
+    const entry = updatedQuests.find((q) => q.questId === questId);
     let questCompleted: TrackResult["questCompleted"];
-    if (questEntry.progress >= questEntry.target && !questEntry.completed) {
-        questEntry.completed = true;
-
-        const tier = await PremiumService.getTier(userId);
-        const coinReward = getQuestCoinReward(template.difficulty, tier);
-        await CurrencyService.addCoin(userId, guildId, coinReward, "quest_reward", {
-            questId: questEntry.questId,
-            difficulty: template.difficulty,
-        });
-        questEntry.rewardPaid = true;
-
-        questCompleted = { name: template.nameKey, reward: coinReward };
+    if (entry && entry.progress >= entry.target && !entry.completed) {
+        questCompleted = await completeQuest(userId, guildId, date, entry);
+        if (questCompleted) entry.completed = true;
     }
 
-    await UserQuestModel.updateOne({ userId, date }, { $set: { quests: doc.quests } });
-    await redis.setJson(cacheKey(userId, date), doc.quests, secondsUntilUTCMidnight());
+    await redis.setJson(cacheKey(userId, date), updatedQuests, secondsUntilUTCMidnight());
 
-    const allComplete = doc.quests.every((q) => q.completed);
+    const allComplete = updatedQuests.every((q) => q.completed);
 
     return {
         questCompleted,
@@ -131,6 +185,25 @@ interface ClaimResult {
     completedCount?: number;
 }
 
+async function payStreakBonus(
+    userId: string,
+    date: string,
+    newStreak: number,
+    tier: Awaited<ReturnType<typeof PremiumService.getTier>>
+): Promise<number> {
+    for (const milestone of QUEST_STREAK_MILESTONES) {
+        if (newStreak === milestone.days) {
+            const bonus = milestone.rewards[tier ?? "free"];
+            await WalletService.addStar(userId, bonus, "quest_streak", {
+                date,
+                streakDays: milestone.days,
+            });
+            return bonus;
+        }
+    }
+    return 0;
+}
+
 async function claim(userId: string): Promise<ClaimResult> {
     const doc = await getOrCreateToday(userId);
     const date = getTodayDateKey();
@@ -145,34 +218,30 @@ async function claim(userId: string): Promise<ClaimResult> {
         return { success: false, alreadyClaimed: true };
     }
 
-    const tier = await PremiumService.getTier(userId);
-
-    const starReward = getQuestStarReward(tier);
-    await WalletService.addStar(userId, starReward, "quest_complete", { date });
-
+    // questStreak / lastQuestDate only change through this guarded claim, so the values read
+    // above are still the pre-claim values for whichever concurrent call wins the update below.
     let newStreak = 1;
     if (doc.lastQuestDate && isConsecutiveDate(doc.lastQuestDate, date)) {
         newStreak = doc.questStreak + 1;
     }
 
-    let streakBonus = 0;
-    for (const milestone of QUEST_STREAK_MILESTONES) {
-        if (newStreak === milestone.days) {
-            streakBonus = milestone.rewards[tier ?? "free"];
-            await WalletService.addStar(userId, streakBonus, "quest_streak", {
-                date,
-                streakDays: milestone.days,
-            });
-            break;
-        }
+    // Claim atomically BEFORE paying — concurrent /quest claim calls race here and only one wins.
+    const claimed = await UserQuestModel.findOneAndUpdate(
+        { userId, date, claimed: false, quests: { $not: { $elemMatch: { completed: false } } } },
+        { $set: { claimed: true, questStreak: newStreak, lastQuestDate: date } },
+        { returnDocument: "after" }
+    );
+    if (!claimed) {
+        return { success: false, alreadyClaimed: true };
     }
 
-    await UserQuestModel.updateOne(
-        { userId, date },
-        { $set: { claimed: true, questStreak: newStreak, lastQuestDate: date } }
-    );
-
     await redis.deleteKey(cacheKey(userId, date));
+
+    const tier = await PremiumService.getTier(userId);
+    const starReward = getQuestStarReward(tier);
+    await WalletService.addStar(userId, starReward, "quest_complete", { date });
+
+    const streakBonus = await payStreakBonus(userId, date, newStreak, tier);
 
     return {
         success: true,

@@ -558,15 +558,25 @@ async function handleCraft(interaction: ChatInputCommandInteraction, locale: Sup
         return;
     }
 
-    // Execute craft
-    try {
-        await CharacterService.deductMaterials(interaction.user.id, recipe.materials);
-        await CharacterService.deductGold(interaction.user.id, recipe.goldCost);
-    } catch {
-        const errEmbed = new EmbedBuilder()
-            .setDescription(t(locale, "adventure.craft.no_materials"))
-            .setColor(0xed4245);
-        await confirmInteraction.update({ embeds: [errEmbed], components: [] });
+    // Acknowledge first — the spend + item generation below hit the DB (3-second rule)
+    await confirmInteraction.deferUpdate();
+
+    // Execute craft: gold + materials are spent in one guarded update (nothing lost if short)
+    const shortOf = await CharacterService.spendGoldAndMaterials(
+        interaction.user.id,
+        recipe.goldCost,
+        recipe.materials
+    );
+    if (shortOf) {
+        const description =
+            shortOf === "materials"
+                ? t(locale, "adventure.craft.no_materials", { missing: matDisplay })
+                : t(locale, "adventure.craft.no_gold", {
+                      balance: String((await CharacterService.requireCharacter(interaction.user.id)).gold),
+                      required: String(recipe.goldCost),
+                  });
+        const errEmbed = new EmbedBuilder().setDescription(description).setColor(0xed4245);
+        await confirmInteraction.editReply({ embeds: [errEmbed], components: [] });
         return;
     }
 
@@ -588,7 +598,7 @@ async function handleCraft(interaction: ChatInputCommandInteraction, locale: Sup
         )
         .setColor(RARITY_CONFIG[item.rarity].color);
 
-    await confirmInteraction.update({ embeds: [successEmbed], components: [] });
+    await confirmInteraction.editReply({ embeds: [successEmbed], components: [] });
     CharacterService.incrementItemsCrafted(interaction.user.id, 1).catch(() => {});
     GuildQuestService.trackProgress(interaction.user.id, "craft_equipment", 1, interaction.guildId ?? undefined).catch(
         () => {}
@@ -950,15 +960,20 @@ async function handleAdvance(interaction: ChatInputCommandInteraction, locale: S
         return;
     }
 
-    // Deduct materials and gold
-    try {
-        await CharacterService.deductMaterials(userId, ADVANCEMENT_REQUIREMENTS.materials);
-        await CharacterService.deductGold(userId, ADVANCEMENT_REQUIREMENTS.goldCost);
-    } catch {
+    // Acknowledge first — the spend + class change below hit the DB (3-second rule)
+    await confirmInteraction.deferUpdate();
+
+    // Spend materials and gold in one guarded update (nothing lost if either is short)
+    const shortOf = await CharacterService.spendGoldAndMaterials(
+        userId,
+        ADVANCEMENT_REQUIREMENTS.goldCost,
+        ADVANCEMENT_REQUIREMENTS.materials
+    );
+    if (shortOf) {
         const errEmbed = new EmbedBuilder()
             .setDescription(t(locale, "adventure.advance.insufficient"))
             .setColor(0xed4245);
-        await confirmInteraction.update({ embeds: [errEmbed], components: [] });
+        await confirmInteraction.editReply({ embeds: [errEmbed], components: [] });
         return;
     }
 
@@ -970,7 +985,7 @@ async function handleAdvance(interaction: ChatInputCommandInteraction, locale: S
         .setDescription(t(locale, "adventure.advance.success", { class: `${selectedConfig.emoji} ${selectedName}` }))
         .setColor(0x57f287);
 
-    await confirmInteraction.update({ embeds: [successEmbed], components: [] });
+    await confirmInteraction.editReply({ embeds: [successEmbed], components: [] });
 }
 
 // --- /adventure dev-reset ---
