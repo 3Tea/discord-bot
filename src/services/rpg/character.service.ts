@@ -269,16 +269,14 @@ function sumMaterials(materials: { key: string; qty: number }[]): Map<string, nu
     return totals;
 }
 
-/**
- * Atomically spend gold and materials in ONE guarded update: every balance is checked with $gte
- * inside the same write, so concurrent spends can't go negative and nothing is taken unless
- * everything is available. Returns null on success, or which resource was short.
- */
-async function spendGoldAndMaterials(
-    userId: string,
-    gold: number,
-    materials: { key: string; qty: number }[]
-): Promise<"gold" | "materials" | null> {
+interface SpendPlan {
+    filter: Record<string, unknown>;
+    inc: Record<string, number>;
+    totals: Map<string, number>;
+}
+
+/** Build the $gte guards and negative $inc for a gold + materials spend. */
+function buildSpendPlan(userId: string, gold: number, materials: { key: string; qty: number }[]): SpendPlan {
     const filter: Record<string, unknown> = { userId };
     const inc: Record<string, number> = {};
     if (gold > 0) {
@@ -291,23 +289,66 @@ async function spendGoldAndMaterials(
         filter[`materials.${key}`] = { $gte: qty };
         inc[`materials.${key}`] = -qty;
     }
+    return { filter, inc, totals };
+}
+
+/** Which resource is short on the fresh (uncached) character, or null when both suffice. */
+function findShortResource(fresh: ICharacter, gold: number, totals: Map<string, number>): "gold" | "materials" | null {
+    for (const [key, qty] of totals) {
+        if (getMaterialCount(fresh.materials, key) < qty) return "materials";
+    }
+    return fresh.gold < gold ? "gold" : null;
+}
+
+/**
+ * Atomically spend gold and materials in ONE guarded update: every balance is checked with $gte
+ * inside the same write, so concurrent spends can't go negative and nothing is taken unless
+ * everything is available. Returns null on success, or which resource was short.
+ */
+async function spendGoldAndMaterials(
+    userId: string,
+    gold: number,
+    materials: { key: string; qty: number }[]
+): Promise<"gold" | "materials" | null> {
+    const { filter, inc, totals } = buildSpendPlan(userId, gold, materials);
     if (Object.keys(inc).length === 0) return null;
 
     const update: UpdateQuery<ICharacter> = { $inc: inc };
     const result = await CharacterModel.updateOne(filter as QueryFilter<ICharacter>, update);
-    if (result.modifiedCount === 1) {
-        await redis.deleteKey(`rpg_char:${userId}`);
-        return null;
-    }
+    await redis.deleteKey(`rpg_char:${userId}`);
+    if (result.modifiedCount === 1) return null;
 
     // Nothing was spent — read fresh (not cached) state to report which resource is short.
     const fresh = await CharacterModel.findOne({ userId }).lean();
     if (!fresh) throw new CharacterNotFoundError(userId);
+    return findShortResource(fresh, gold, totals) ?? "gold";
+}
+
+/**
+ * Class advancement: pay the cost AND set the advanced class in the same guarded write, which
+ * only matches a character that has not advanced yet. Two concurrent confirmations can therefore
+ * never both pay. Returns null on success, or why nothing happened.
+ */
+async function advanceClassWithCost(
+    userId: string,
+    advancedClass: AdvancedClassType,
+    gold: number,
+    materials: { key: string; qty: number }[]
+): Promise<"gold" | "materials" | "already_advanced" | null> {
+    const { filter, inc, totals } = buildSpendPlan(userId, gold, materials);
+    // `advancedClass: null` matches both an explicit null and a missing field
+    const guarded = { ...filter, advancedClass: null };
+    const update: UpdateQuery<ICharacter> = { $set: { advancedClass } };
+    if (Object.keys(inc).length > 0) update.$inc = inc;
+
+    const result = await CharacterModel.updateOne(guarded as QueryFilter<ICharacter>, update);
     await redis.deleteKey(`rpg_char:${userId}`);
-    for (const [key, qty] of totals) {
-        if (getMaterialCount(fresh.materials, key) < qty) return "materials";
-    }
-    return "gold";
+    if (result.modifiedCount === 1) return null;
+
+    const fresh = await CharacterModel.findOne({ userId }).lean();
+    if (!fresh) throw new CharacterNotFoundError(userId);
+    if (fresh.advancedClass) return "already_advanced";
+    return findShortResource(fresh, gold, totals) ?? "gold";
 }
 
 async function deductMaterials(userId: string, materials: { key: string; qty: number }[]): Promise<void> {
@@ -376,6 +417,7 @@ const CharacterService = {
     addCrate,
     deductCrate,
     advanceClass,
+    advanceClassWithCost,
     incrementMonstersKilled,
     incrementItemsCrafted,
     CharacterNotFoundError,

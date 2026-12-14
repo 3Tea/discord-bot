@@ -12,7 +12,13 @@ import {
 import redis from "../../connector/redis";
 import { FOOTER } from "../../util/config";
 import { BUTTON_ID } from "../../util/config/button";
-import { checkCooldown, setCooldown, updatePanel } from "../../util/voice/helpers";
+import {
+    checkCooldown,
+    renameVoiceChannel,
+    setCooldown,
+    updatePanel,
+    VOICE_RENAME_COOLDOWN_SEC,
+} from "../../util/voice/helpers";
 import { resolveLocale } from "../../util/i18n/locale";
 import { t } from "../../util/i18n/t";
 import { descriptionLocales } from "../../util/i18n/commandLocales";
@@ -174,11 +180,15 @@ export default {
                     if (!(await checkCooldown(interaction, cdKey, locale))) return;
                     const name = interaction.options.getString("string", true);
                     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-                    await voiceChannel.setName(`* ${name}`, `setVoiceName to ${name} ${FOOTER.text}`);
-                    await setCooldown(cdKey, 120);
-                    await updatePanel(voiceChannel, locale);
+                    // Discord allows 2 renames per 10 min: start the cooldown before the request and
+                    // don't block the reply on a rate-limited rename (same flow as the rename modal)
+                    await setCooldown(cdKey, VOICE_RENAME_COOLDOWN_SEC);
+                    const outcome = await renameVoiceChannel(voiceChannel, name, locale);
+                    if (outcome === "done") await updatePanel(voiceChannel, locale);
                     await interaction.editReply({
-                        content: t(locale, "voice.renamed", { name }),
+                        content: t(locale, outcome === "done" ? "voice.renamed" : "voice.rename_queued", { name }),
+                        // The name is user-controlled: never let it ping anyone
+                        allowedMentions: { parse: [] },
                     });
                     break;
                 }

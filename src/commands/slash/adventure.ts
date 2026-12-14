@@ -807,16 +807,28 @@ function buildStatBonusLine(locale: SupportedLocale, statBonus: Partial<Record<s
         .join(", ");
 }
 
+function advancedClassName(advancedClass: string, locale: SupportedLocale): string {
+    const advConfig = ADVANCED_CLASS_CONFIG[advancedClass as AdvancedClassType];
+    return advConfig ? t(locale, `rpg.advanced.${advConfig.key}`) : advancedClass;
+}
+
+/** "Already advanced to X" text, read fresh after a guarded advancement lost a race. */
+async function describeAlreadyAdvanced(userId: string, locale: SupportedLocale): Promise<string> {
+    const char = await CharacterService.requireCharacter(userId);
+    const className = char.advancedClass ? advancedClassName(char.advancedClass, locale) : "—";
+    return t(locale, "adventure.advance.already", { class: className });
+}
+
 async function handleAdvance(interaction: ChatInputCommandInteraction, locale: SupportedLocale): Promise<void> {
     const userId = interaction.user.id;
     const char = await CharacterService.requireCharacter(userId);
 
     // Check: already advanced
     if (char.advancedClass) {
-        const advConfig = ADVANCED_CLASS_CONFIG[char.advancedClass as AdvancedClassType];
-        const className = advConfig ? t(locale, `rpg.advanced.${advConfig.key}`) : char.advancedClass;
         const embed = new EmbedBuilder()
-            .setDescription(t(locale, "adventure.advance.already", { class: className }))
+            .setDescription(
+                t(locale, "adventure.advance.already", { class: advancedClassName(char.advancedClass, locale) })
+            )
             .setColor(0xed4245);
         await Reply.embedEdit(interaction, embed);
         return;
@@ -963,22 +975,23 @@ async function handleAdvance(interaction: ChatInputCommandInteraction, locale: S
     // Acknowledge first — the spend + class change below hit the DB (3-second rule)
     await confirmInteraction.deferUpdate();
 
-    // Spend materials and gold in one guarded update (nothing lost if either is short)
-    const shortOf = await CharacterService.spendGoldAndMaterials(
+    // Pay the cost and set the class in one guarded write: nothing is lost if a resource is short,
+    // and a second concurrent confirmation can't pay again once the class is set
+    const failure = await CharacterService.advanceClassWithCost(
         userId,
+        selectedClass,
         ADVANCEMENT_REQUIREMENTS.goldCost,
         ADVANCEMENT_REQUIREMENTS.materials
     );
-    if (shortOf) {
-        const errEmbed = new EmbedBuilder()
-            .setDescription(t(locale, "adventure.advance.insufficient"))
-            .setColor(0xed4245);
+    if (failure) {
+        const description =
+            failure === "already_advanced"
+                ? await describeAlreadyAdvanced(userId, locale)
+                : t(locale, "adventure.advance.insufficient");
+        const errEmbed = new EmbedBuilder().setDescription(description).setColor(0xed4245);
         await confirmInteraction.editReply({ embeds: [errEmbed], components: [] });
         return;
     }
-
-    // Advance class
-    await CharacterService.advanceClass(userId, selectedClass);
 
     const successEmbed = new EmbedBuilder()
         .setTitle(t(locale, "adventure.advance.success_title"))
