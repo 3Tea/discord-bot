@@ -1,5 +1,5 @@
 // src/services/rpg/character.service.ts
-import type { UpdateQuery } from "mongoose";
+import type { QueryFilter, UpdateQuery } from "mongoose";
 import CharacterModel, { ICharacter } from "../../models/character.model";
 import EquipmentModel from "../../models/equipment.model";
 import redis from "../../connector/redis";
@@ -262,21 +262,63 @@ async function hasEnoughMaterials(userId: string, materials: { key: string; qty:
     return true;
 }
 
-async function deductMaterials(userId: string, materials: { key: string; qty: number }[]): Promise<void> {
-    const char = await requireCharacter(userId);
-    for (const { key, qty } of materials) {
-        const available = getMaterialCount(char.materials, key);
-        if (available < qty) {
-            throw new InsufficientMaterialsError(key, available, qty);
-        }
-    }
+/** Merge duplicate material keys so guards and decrements use the total per key. */
+function sumMaterials(materials: { key: string; qty: number }[]): Map<string, number> {
+    const totals = new Map<string, number>();
+    for (const { key, qty } of materials) totals.set(key, (totals.get(key) ?? 0) + qty);
+    return totals;
+}
+
+/**
+ * Atomically spend gold and materials in ONE guarded update: every balance is checked with $gte
+ * inside the same write, so concurrent spends can't go negative and nothing is taken unless
+ * everything is available. Returns null on success, or which resource was short.
+ */
+async function spendGoldAndMaterials(
+    userId: string,
+    gold: number,
+    materials: { key: string; qty: number }[]
+): Promise<"gold" | "materials" | null> {
+    const filter: Record<string, unknown> = { userId };
     const inc: Record<string, number> = {};
-    for (const { key, qty } of materials) {
+    if (gold > 0) {
+        filter.gold = { $gte: gold };
+        inc.gold = -gold;
+    }
+    const totals = sumMaterials(materials);
+    for (const [key, qty] of totals) {
+        if (qty <= 0) continue;
+        filter[`materials.${key}`] = { $gte: qty };
         inc[`materials.${key}`] = -qty;
     }
+    if (Object.keys(inc).length === 0) return null;
+
     const update: UpdateQuery<ICharacter> = { $inc: inc };
-    await CharacterModel.updateOne({ userId }, update);
+    const result = await CharacterModel.updateOne(filter as QueryFilter<ICharacter>, update);
+    if (result.modifiedCount === 1) {
+        await redis.deleteKey(`rpg_char:${userId}`);
+        return null;
+    }
+
+    // Nothing was spent — read fresh (not cached) state to report which resource is short.
+    const fresh = await CharacterModel.findOne({ userId }).lean();
+    if (!fresh) throw new CharacterNotFoundError(userId);
     await redis.deleteKey(`rpg_char:${userId}`);
+    for (const [key, qty] of totals) {
+        if (getMaterialCount(fresh.materials, key) < qty) return "materials";
+    }
+    return "gold";
+}
+
+async function deductMaterials(userId: string, materials: { key: string; qty: number }[]): Promise<void> {
+    const shortOf = await spendGoldAndMaterials(userId, 0, materials);
+    if (shortOf === null) return;
+    const char = await requireCharacter(userId);
+    for (const [key, qty] of sumMaterials(materials)) {
+        const available = getMaterialCount(char.materials, key);
+        if (available < qty) throw new InsufficientMaterialsError(key, available, qty);
+    }
+    throw new InsufficientMaterialsError(materials[0]?.key ?? "unknown", 0, materials[0]?.qty ?? 0);
 }
 
 async function addCrate(userId: string, crateType: CrateType, qty: number = 1): Promise<void> {
@@ -330,6 +372,7 @@ const CharacterService = {
     getMaxMp,
     hasEnoughMaterials,
     deductMaterials,
+    spendGoldAndMaterials,
     addCrate,
     deductCrate,
     advanceClass,
