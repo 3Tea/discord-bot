@@ -22,6 +22,8 @@ import {
     COMBAT_TTL,
     RUN_TTL,
     COMBAT_LOCK_TTL,
+    isForeignRunMessage,
+    replyNotYourRun,
 } from "../commands/slash/dungeon";
 import GuildQuestService from "../services/rpg/guildQuest.service";
 import GuildService from "../services/rpg/guild.service";
@@ -295,6 +297,11 @@ export async function handleCombatAction(
     const combatKey = `dungeon_combat:${userId}`;
     const runKey = `dungeon_run:${userId}`;
 
+    if (isForeignRunMessage(interaction)) {
+        await replyNotYourRun(interaction);
+        return;
+    }
+
     const locked = await redis.setKeyNX(lockKey, "1", COMBAT_LOCK_TTL);
     if (!locked) {
         await interaction.deferUpdate().catch(() => {});
@@ -312,18 +319,14 @@ export async function handleCombatAction(
             return;
         }
 
-        if (state.userId !== userId) {
-            const foreignLocale = await resolveLocale(interaction).catch((): SupportedLocale => "en");
-            await interaction.reply({
-                content: t(foreignLocale, "common.no_permission"),
-                flags: MessageFlags.Ephemeral,
-            });
+        const runState = await redis.getJson<DungeonRunState>(runKey);
+        if (state.userId !== userId || isForeignRunMessage(interaction, runState)) {
+            await replyNotYourRun(interaction);
             return;
         }
 
         await interaction.deferUpdate();
 
-        const runState = await redis.getJson<DungeonRunState>(runKey);
         const locale = (runState?.locale ?? "en") as SupportedLocale;
         const result = CombatService.executeAction(state, action);
 

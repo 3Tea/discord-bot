@@ -133,6 +133,48 @@ function cooldownKey(userId: string): string {
     return `dungeon_cd:${userId}`;
 }
 
+function joinLockKey(partyId: string): string {
+    return `team_join_lock:${partyId}`;
+}
+
+const JOIN_LOCK_TTL = 5; // seconds — auto-releases if a join handler dies mid-flight
+const JOIN_LOCK_RETRIES = 20;
+const JOIN_LOCK_RETRY_MS = 100;
+
+/**
+ * Claim the user's active-party slot atomically. Stored JSON-encoded so getJson/isInParty read it
+ * the same way as before. Returns false when the user is already in a party.
+ */
+async function claimActivePartySlot(userId: string, partyId: string): Promise<boolean> {
+    return redis.setKeyNX(activePartyKey(userId), JSON.stringify(partyId), TEAM_DUNGEON_TTL);
+}
+
+/** Slot values are JSON-encoded; the in-memory cache fallback returns them without decoding. */
+function slotPointsTo(value: string | null, partyId: string): boolean {
+    return value === partyId || value === JSON.stringify(partyId);
+}
+
+/** Release a slot only if it still points at this party (never clobber a newer party's slot). */
+async function releaseActivePartySlot(userId: string, partyId: string): Promise<void> {
+    const current = await redis.getJson<string>(activePartyKey(userId));
+    if (slotPointsTo(current, partyId)) await redis.deleteKey(activePartyKey(userId));
+}
+
+/** Serialize read-modify-write of one party's state across concurrent Join clicks. */
+async function withPartyLock<T>(partyId: string, fn: () => Promise<T>): Promise<T | null> {
+    for (let attempt = 0; attempt < JOIN_LOCK_RETRIES; attempt++) {
+        if (await redis.setKeyNX(joinLockKey(partyId), "1", JOIN_LOCK_TTL)) {
+            try {
+                return await fn();
+            } finally {
+                await redis.deleteKey(joinLockKey(partyId));
+            }
+        }
+        await new Promise((r) => setTimeout(r, JOIN_LOCK_RETRY_MS));
+    }
+    return null;
+}
+
 function teamActionKey(partyId: string, userId: string): string {
     return `team_action:${partyId}:${userId}`;
 }
@@ -187,9 +229,12 @@ function getMpCost(action: string, advancedClass: AdvancedClassType | null): num
 
 // --- Party Management ---
 
-async function createParty(leaderId: string, channelId: string, locale: string): Promise<TeamPartyState> {
+/** Returns null when the leader is already in a party (concurrent /dungeon team calls). */
+async function createParty(leaderId: string, channelId: string, locale: string): Promise<TeamPartyState | null> {
     const leader = await loadMemberFromCharacter(leaderId);
     const partyId = randomBytes(8).toString("hex");
+
+    if (!(await claimActivePartySlot(leaderId, partyId))) return null;
 
     const leaderChar = await CharacterService.requireCharacter(leaderId);
 
@@ -210,19 +255,33 @@ async function createParty(leaderId: string, channelId: string, locale: string):
         started: false,
     };
 
-    await redis.setJson(partyKey(partyId), state, TEAM_DUNGEON_TTL);
-    await redis.setJson(activePartyKey(leaderId), partyId, TEAM_DUNGEON_TTL);
+    try {
+        await redis.setJson(partyKey(partyId), state, TEAM_DUNGEON_TTL);
+    } catch (error) {
+        await releaseActivePartySlot(leaderId, partyId);
+        throw error;
+    }
 
     return state;
 }
 
-async function joinParty(partyId: string, userId: string): Promise<{ success: boolean; reason?: string }> {
+type JoinResult = { success: boolean; reason?: string };
+
+/** Validate and append a member while holding the party lock. Never leaves a dangling slot. */
+async function addMemberLocked(partyId: string, userId: string): Promise<JoinResult> {
     const state = await getParty(partyId);
     if (!state) return { success: false, reason: "not_found" };
     if (state.started) return { success: false, reason: "already_started" };
     if (state.members.length >= 4) return { success: false, reason: "full" };
     if (state.members.some((m) => m.userId === userId)) return { success: false, reason: "already_in" };
 
+    const member = await loadMemberFromCharacter(userId);
+    state.members.push(member);
+    await redis.setJson(partyKey(partyId), state, TEAM_DUNGEON_TTL);
+    return { success: true };
+}
+
+async function joinParty(partyId: string, userId: string): Promise<JoinResult> {
     // Check character exists
     const char = await CharacterService.getCharacter(userId);
     if (!char) return { success: false, reason: "no_character" };
@@ -231,17 +290,20 @@ async function joinParty(partyId: string, userId: string): Promise<{ success: bo
     const cd = await redis.ttlKey(cooldownKey(userId));
     if (cd > 0) return { success: false, reason: "cooldown" };
 
-    // Check not in another party
-    const existingParty = await redis.getJson<string>(activePartyKey(userId));
-    if (existingParty) return { success: false, reason: "in_party" };
+    // Claim the user's active-party slot first (atomic) so they can't join two parties at once
+    if (!(await claimActivePartySlot(userId, partyId))) {
+        const existing = await redis.getJson<string>(activePartyKey(userId));
+        return { success: false, reason: slotPointsTo(existing, partyId) ? "already_in" : "in_party" };
+    }
 
-    const member = await loadMemberFromCharacter(userId);
-    state.members.push(member);
-
-    await redis.setJson(partyKey(partyId), state, TEAM_DUNGEON_TTL);
-    await redis.setJson(activePartyKey(userId), partyId, TEAM_DUNGEON_TTL);
-
-    return { success: true };
+    let result: JoinResult | null = null;
+    try {
+        result = await withPartyLock(partyId, () => addMemberLocked(partyId, userId));
+    } finally {
+        // Only keep the slot if the member was actually added to the party
+        if (!result?.success) await releaseActivePartySlot(userId, partyId);
+    }
+    return result ?? { success: false, reason: "busy" };
 }
 
 async function getParty(partyId: string): Promise<TeamPartyState | null> {
@@ -694,7 +756,7 @@ async function advanceFloor(state: TeamPartyState): Promise<{ checkpointReached:
 async function cleanupParty(state: TeamPartyState): Promise<void> {
     await redis.deleteKey(partyKey(state.partyId));
     await Promise.all([
-        ...state.members.map((member) => redis.deleteKey(activePartyKey(member.userId))),
+        ...state.members.map((member) => releaseActivePartySlot(member.userId, state.partyId)),
         ...state.members.map((member) => redis.deleteKey(teamActionKey(state.partyId, member.userId))),
     ]);
 }

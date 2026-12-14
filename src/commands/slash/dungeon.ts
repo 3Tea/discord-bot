@@ -1,8 +1,10 @@
 import {
     ActionRowBuilder,
     ButtonBuilder,
+    ButtonInteraction,
     ButtonStyle,
     ChatInputCommandInteraction,
+    ComponentType,
     EmbedBuilder,
     MessageFlags,
     SlashCommandBuilder,
@@ -44,16 +46,45 @@ import { logger } from "../../util/log/logger.mixed";
 import QuestService from "../../services/quest/quest.service";
 import TeamDungeonService from "../../services/rpg/teamDungeon.service";
 import type { TeamPartyState } from "../../services/rpg/teamDungeon.service";
+import { BlocklistService } from "../../services/blocklist/blocklist.service";
 
 export const RUN_TTL = 900;
-export const COMBAT_TTL = 60;
-export const MERCHANT_TTL = 60;
 export const COMBAT_TIMEOUT_MS = 60_000;
 export const MERCHANT_TIMEOUT_MS = 60_000;
+// Redis state must outlive the idle timers: timers are scheduled only after the Discord edit
+// returns, so an equal TTL let the key expire first and the timeout handler silently no-op'd,
+// leaving the run stuck on dead combat buttons until RUN_TTL.
+export const COMBAT_TTL = COMBAT_TIMEOUT_MS / 1000 + 30;
+export const MERCHANT_TTL = MERCHANT_TIMEOUT_MS / 1000 + 30;
 export const COMBAT_LOCK_TTL = 3; // seconds — shorter than Discord 3s ack so dead handlers auto-release
+const SOLO_START_LOCK_TTL = 10; // seconds — guards concurrent /dungeon solo starts for one user
 
 const combatTimers = new Map<string, NodeJS.Timeout>();
 const merchantTimers = new Map<string, NodeJS.Timeout>();
+
+// --- Solo run ownership ---
+
+/**
+ * Solo dungeon buttons share fixed custom IDs and load state by the clicker's ID, so without this
+ * check a click on another player's run message would advance the clicker's own run on that
+ * message. A click is foreign when the message was created by someone else's /dungeon command, or
+ * when it is not the message the clicker's current run is rendered on (a stale message).
+ */
+export function isForeignRunMessage(
+    interaction: ButtonInteraction,
+    runState?: Pick<DungeonRunState, "messageId"> | null
+): boolean {
+    const ownerId = interaction.message.interactionMetadata?.user.id;
+    if (ownerId && ownerId !== interaction.user.id) return true;
+    const runMessageId = runState?.messageId;
+    return Boolean(runMessageId) && runMessageId !== interaction.message.id;
+}
+
+/** Ephemeral "not your run" reply for foreign clicks. Never mutates state. */
+export async function replyNotYourRun(interaction: ButtonInteraction): Promise<void> {
+    const locale = await resolveLocale(interaction).catch((): SupportedLocale => "en");
+    await interaction.reply({ content: t(locale, "dungeon.not_your_run"), flags: MessageFlags.Ephemeral });
+}
 
 // --- Embed builders (exported for button handlers) ---
 
@@ -321,10 +352,17 @@ export function buildRpgCombatEmbed(locale: SupportedLocale, state: RpgCombatSta
 
 // --- Encounter processing for a run ---
 
+/** An encounter that waits for player input and needs an idle timeout scheduled. */
+export interface PendingEncounter {
+    kind: "combat" | "merchant";
+    encounterId: string;
+}
+
 export async function processEncounter(runState: DungeonRunState): Promise<{
     embed: EmbedBuilder;
     rows: ActionRowBuilder<ButtonBuilder>[];
     runEnded: boolean;
+    pending: PendingEncounter | null;
 }> {
     const locale = runState.locale as SupportedLocale;
     const { userId, floor, checkpoint, classType } = runState;
@@ -364,6 +402,7 @@ export async function processEncounter(runState: DungeonRunState): Promise<{
             embed: buildRpgCombatEmbed(locale, combatState, checkpoint),
             rows: buildCombatRow(locale, classType, currentMp, advancedClass),
             runEnded: false,
+            pending: { kind: "combat", encounterId: combatState.encounterId },
         };
     }
 
@@ -396,6 +435,7 @@ export async function processEncounter(runState: DungeonRunState): Promise<{
             embed,
             rows: [buildContinueLeaveRow(locale, runState.encountersLeft)],
             runEnded: false,
+            pending: null,
         };
     }
 
@@ -416,7 +456,7 @@ export async function processEncounter(runState: DungeonRunState): Promise<{
                 currentHp: 0,
                 maxHp: runState.maxHp,
             });
-            return { embed, rows: [], runEnded: true };
+            return { embed, rows: [], runEnded: true, pending: null };
         }
 
         const embed = buildTrapEmbed(locale, {
@@ -433,6 +473,7 @@ export async function processEncounter(runState: DungeonRunState): Promise<{
             embed,
             rows: [buildContinueLeaveRow(locale, runState.encountersLeft)],
             runEnded: false,
+            pending: null,
         };
     }
 
@@ -456,7 +497,22 @@ export async function processEncounter(runState: DungeonRunState): Promise<{
             buildContinueLeaveRow(locale, runState.encountersLeft),
         ],
         runEnded: false,
+        pending: { kind: "merchant", encounterId: merchantState.encounterId },
     };
+}
+
+/** Schedule the idle timeout for an encounter that waits for input (combat or merchant). */
+export function schedulePendingTimeout(
+    interaction: { editReply: ChatInputCommandInteraction["editReply"] },
+    userId: string,
+    locale: SupportedLocale,
+    pending: PendingEncounter | null
+): void {
+    if (pending?.kind === "combat") {
+        scheduleCombatTimeout(interaction, userId, locale, pending.encounterId);
+    } else if (pending?.kind === "merchant") {
+        scheduleMerchantTimeout(interaction, userId, locale, pending.encounterId);
+    }
 }
 
 /**
@@ -480,7 +536,9 @@ export function scheduleCombatTimeout(
         combatTimers.delete(userId);
         try {
             const active = await redis.getJson<RpgCombatState>(combatKey);
-            if (active?.encounterId !== encounterId) return;
+            // A different encounterId means a newer turn superseded this timer. A missing key means
+            // the state expired — every normal transition cancels the timer, so treat it as a timeout.
+            if (active && active.encounterId !== encounterId) return;
             await redis.deleteKey(combatKey);
 
             const runState = await redis.getJson<DungeonRunState>(runKey);
@@ -529,7 +587,8 @@ export function scheduleMerchantTimeout(
         merchantTimers.delete(userId);
         try {
             const active = await redis.getJson<MerchantState>(merchantKey);
-            if (!active || active.encounterId !== encounterId) return;
+            // Purchases delete the merchant key and cancel this timer; a missing key here means expiry.
+            if (active && active.encounterId !== encounterId) return;
             await redis.deleteKey(merchantKey);
 
             const runState = await redis.getJson<DungeonRunState>(runKey);
@@ -583,7 +642,7 @@ function buildLobbyEmbed(locale: SupportedLocale, party: TeamPartyState): EmbedB
         for (let i = 0; i < party.members.length; i++) {
             const m = party.members[i];
             const cls = TeamDungeonService.getClassLabel(m.classType, m.advancedClass);
-            const suffix = m.userId === party.leaderId ? " (Leader)" : "";
+            const suffix = m.userId === party.leaderId ? ` ${t(locale, "dungeon.team.leader_tag")}` : "";
             lines.push(
                 t(locale, "dungeon.team.member", {
                     index: String(i + 1),
@@ -621,7 +680,7 @@ function buildLobbyRow(locale: SupportedLocale, memberCount: number): ActionRowB
 
 function buildTeamCombatEmbed(locale: SupportedLocale, party: TeamPartyState): EmbedBuilder {
     if (!party.monster) {
-        return new EmbedBuilder().setDescription("No monster").setColor(0x95a5a6);
+        return new EmbedBuilder().setDescription(t(locale, "common.error")).setColor(0x95a5a6);
     }
 
     const monster = party.monster;
@@ -633,7 +692,9 @@ function buildTeamCombatEmbed(locale: SupportedLocale, party: TeamPartyState): E
     const partyLines = party.members
         .map((m) => {
             const cls = TeamDungeonService.getClassLabel(m.classType, m.advancedClass);
-            const status = m.alive ? `HP: **${m.hp}**/${m.maxHp} | MP: **${m.mp}**/${m.maxMp}` : "**DOWNED**";
+            const status = m.alive
+                ? `HP: **${m.hp}**/${m.maxHp} | MP: **${m.mp}**/${m.maxMp}`
+                : t(locale, "dungeon.team.downed_status");
             return `${cls.emoji} <@${m.userId}> (${cls.name}) — ${status}`;
         })
         .join("\n");
@@ -670,12 +731,12 @@ function buildTeamCombatRow(
         .setStyle(ButtonStyle.Danger);
     const skill1Btn = new ButtonBuilder()
         .setCustomId(`td_skill1:${partyId}`)
-        .setLabel("Skill 1")
+        .setLabel(t(locale, "dungeon.btn.skill1_generic"))
         .setEmoji("✨")
         .setStyle(ButtonStyle.Primary);
     const skill2Btn = new ButtonBuilder()
         .setCustomId(`td_skill2:${partyId}`)
-        .setLabel("Skill 2")
+        .setLabel(t(locale, "dungeon.btn.skill2_generic"))
         .setEmoji("🔥")
         .setStyle(ButtonStyle.Primary);
     const defendBtn = new ButtonBuilder()
@@ -687,7 +748,7 @@ function buildTeamCombatRow(
     if (hasAdvanced) {
         const ultimateBtn = new ButtonBuilder()
             .setCustomId(`td_ultimate:${partyId}`)
-            .setLabel("Ultimate")
+            .setLabel(t(locale, "dungeon.btn.ultimate"))
             .setEmoji("💥")
             .setStyle(ButtonStyle.Danger);
 
@@ -705,27 +766,31 @@ function buildTeamCombatRow(
 type TeamTurnResultType = import("../../services/rpg/teamDungeon.service").TeamTurnResult;
 type MemberActionType = TeamTurnResultType["memberActions"][number];
 
-function formatMemberActionLine(ma: MemberActionType, party: TeamPartyState): string {
+function formatMemberActionLine(locale: SupportedLocale, ma: MemberActionType, party: TeamPartyState): string {
     const member = party.members.find((m) => m.userId === ma.userId);
     if (!member) return "";
     const cls = TeamDungeonService.getClassLabel(member.classType, member.advancedClass);
     const prefix = `${cls.emoji} <@${ma.userId}>`;
-    if (ma.action === "defend") return `${prefix} defended (+${ma.healed} HP)`;
-    if (ma.damage > 0) return `${prefix} dealt **${ma.damage}** damage`;
-    if (ma.healed > 0) return `${prefix} healed **${ma.healed}** HP`;
-    return `${prefix} used ${ma.action}`;
+    if (ma.action === "defend") {
+        return `${prefix} ${t(locale, "dungeon.team.action.defend", { amount: String(ma.healed) })}`;
+    }
+    if (ma.damage > 0) return `${prefix} ${t(locale, "dungeon.team.action.damage", { amount: String(ma.damage) })}`;
+    if (ma.healed > 0) return `${prefix} ${t(locale, "dungeon.team.action.heal", { amount: String(ma.healed) })}`;
+    return `${prefix} ${t(locale, "dungeon.team.action.other", { action: ma.action })}`;
 }
 
-function formatPartyStatusLines(party: TeamPartyState): string[] {
+function formatPartyStatusLines(locale: SupportedLocale, party: TeamPartyState): string[] {
     return party.members.map((m) => {
         const cls = TeamDungeonService.getClassLabel(m.classType, m.advancedClass);
-        const status = m.alive ? `HP: **${m.hp}**/${m.maxHp} | MP: **${m.mp}**/${m.maxMp}` : "**DOWNED**";
+        const status = m.alive
+            ? `HP: **${m.hp}**/${m.maxHp} | MP: **${m.mp}**/${m.maxMp}`
+            : t(locale, "dungeon.team.downed_status");
         return `${cls.emoji} <@${m.userId}> — ${status}`;
     });
 }
 
 function buildRevealLines(locale: SupportedLocale, party: TeamPartyState, result: TeamTurnResultType): string[] {
-    const lines = result.memberActions.map((ma) => formatMemberActionLine(ma, party)).filter(Boolean);
+    const lines = result.memberActions.map((ma) => formatMemberActionLine(locale, ma, party)).filter(Boolean);
 
     if (result.revivedThisTurn) {
         lines.push(
@@ -739,7 +804,7 @@ function buildRevealLines(locale: SupportedLocale, party: TeamPartyState, result
     if (result.monsterDamagePerTarget > 0 && !result.monsterDefeated) {
         lines.push(
             t(locale, "dungeon.team.monster_attack", {
-                monster: party.monster?.name ?? "Monster",
+                monster: party.monster?.name ?? t(locale, "dungeon.team.monster_label"),
                 damage: String(result.monsterDamagePerTarget),
             })
         );
@@ -754,7 +819,7 @@ function buildRevealLines(locale: SupportedLocale, party: TeamPartyState, result
         );
     }
 
-    lines.push("", ...formatPartyStatusLines(party));
+    lines.push("", ...formatPartyStatusLines(locale, party));
     return lines;
 }
 
@@ -762,6 +827,18 @@ function revealColor(result: import("../../services/rpg/teamDungeon.service").Te
     if (result.monsterDefeated) return 0x2ecc71;
     if (result.teamWiped) return 0xed4245;
     return 0x3498db;
+}
+
+// --- Team dungeon: collector safety ---
+
+/** Report a failed collector click to the clicker without touching the shared party message. */
+async function replyCollectorError(btnInteraction: ButtonInteraction, locale: SupportedLocale): Promise<void> {
+    const payload = { content: t(locale, "common.error"), flags: MessageFlags.Ephemeral } as const;
+    if (btnInteraction.replied || btnInteraction.deferred) {
+        await btnInteraction.followUp(payload).catch(() => {});
+    } else {
+        await btnInteraction.reply(payload).catch(() => {});
+    }
 }
 
 // --- Team dungeon: action collector for one turn ---
@@ -782,32 +859,49 @@ async function collectTeamActions(
     const aliveIds = new Set(party.members.filter((m) => m.alive).map((m) => m.userId));
 
     try {
-        const collector = msg.createMessageComponentCollector({ time: 30_000 });
+        const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 30_000 });
 
         await new Promise<void>((resolve) => {
             collector.on("collect", async (btnInteraction) => {
                 const userId = btnInteraction.user.id;
 
-                if (!aliveIds.has(userId) || submitted.has(userId)) {
+                try {
+                    if (!aliveIds.has(userId) || submitted.has(userId)) {
+                        await btnInteraction.reply({
+                            content: t(
+                                locale,
+                                submitted.has(userId) ? "dungeon.team.already_in" : "dungeon.team.waiting"
+                            ),
+                            flags: MessageFlags.Ephemeral,
+                        });
+                        return;
+                    }
+
+                    // Mark before awaiting so a double-click can't submit twice
+                    submitted.add(userId);
+                    const actionPart = btnInteraction.customId.split(":")[0].replace("td_", "");
+                    const stored = await TeamDungeonService.submitAction(partyId, userId, actionPart).catch(
+                        (error: unknown) => {
+                            submitted.delete(userId); // let auto-defend cover this member
+                            throw error;
+                        }
+                    );
+                    if (!stored) submitted.delete(userId);
+
                     await btnInteraction.reply({
-                        content: t(locale, submitted.has(userId) ? "dungeon.team.already_in" : "dungeon.team.waiting"),
+                        content: t(locale, "dungeon.team.joined"),
                         flags: MessageFlags.Ephemeral,
                     });
-                    return;
-                }
 
-                const actionPart = btnInteraction.customId.split(":")[0].replace("td_", "");
-                await TeamDungeonService.submitAction(partyId, userId, actionPart);
-                submitted.add(userId);
-
-                await btnInteraction.reply({
-                    content: t(locale, "dungeon.team.joined"),
-                    flags: MessageFlags.Ephemeral,
-                });
-
-                const freshParty = await TeamDungeonService.getParty(partyId);
-                if (freshParty && (await TeamDungeonService.allAliveSubmitted(freshParty))) {
-                    collector.stop("all_submitted");
+                    const freshParty = await TeamDungeonService.getParty(partyId);
+                    if (freshParty && (await TeamDungeonService.allAliveSubmitted(freshParty))) {
+                        collector.stop("all_submitted");
+                    }
+                } catch (error) {
+                    logger.error(
+                        `[dungeon:team] action click failed: ${error instanceof Error ? error.message : "Unknown error"}`
+                    );
+                    await replyCollectorError(btnInteraction, locale);
                 }
             });
 
@@ -848,7 +942,9 @@ async function resolveTeamTurnAndShow(
     await TeamDungeonService.saveParty(resolveParty);
 
     const revealEmbed = new EmbedBuilder()
-        .setTitle(`${t(locale, "dungeon.team.title")} — Turn ${resolveParty.turn - 1} Result`)
+        .setTitle(
+            `${t(locale, "dungeon.team.title")} — ${t(locale, "dungeon.team.turn_result", { turn: String(resolveParty.turn - 1) })}`
+        )
         .setDescription(buildRevealLines(locale, resolveParty, result).join("\n"))
         .setColor(revealColor(result));
     await interaction.editReply({ embeds: [revealEmbed], components: [] });
@@ -901,6 +997,66 @@ function resolveJoinError(locale: SupportedLocale, reason?: string): string {
 
 // --- Team dungeon: lobby phase ---
 
+async function handleLobbyJoin(
+    btnInteraction: ButtonInteraction,
+    locale: SupportedLocale,
+    partyId: string
+): Promise<void> {
+    // Blocked users are notified by the global button dispatcher; never let them join a party.
+    const { blocked } = await BlocklistService.isUserBlocked(btnInteraction.user.id).catch(() => ({
+        blocked: false,
+    }));
+    if (blocked) return;
+
+    const joinResult = await TeamDungeonService.joinParty(partyId, btnInteraction.user.id);
+    if (!joinResult.success) {
+        await btnInteraction.reply({
+            content: resolveJoinError(locale, joinResult.reason),
+            flags: MessageFlags.Ephemeral,
+        });
+        return;
+    }
+
+    const updatedParty = await TeamDungeonService.getParty(partyId);
+    if (updatedParty) {
+        await btnInteraction.update({
+            embeds: [buildLobbyEmbed(locale, updatedParty)],
+            components: [buildLobbyRow(locale, updatedParty.members.length)],
+        });
+    } else {
+        await btnInteraction.deferUpdate();
+    }
+}
+
+/** Returns true when the run started. */
+async function handleLobbyStart(
+    btnInteraction: ButtonInteraction,
+    locale: SupportedLocale,
+    party: TeamPartyState
+): Promise<boolean> {
+    const currentParty = await TeamDungeonService.getParty(party.partyId);
+    if (btnInteraction.user.id !== party.leaderId || !currentParty || currentParty.members.length < 2) {
+        await btnInteraction.reply({
+            content: t(locale, "dungeon.team.need_more"),
+            flags: MessageFlags.Ephemeral,
+        });
+        return false;
+    }
+
+    const startedParty = await TeamDungeonService.startRun(party.partyId);
+    if (!startedParty) {
+        await btnInteraction.reply({ content: t(locale, "common.error"), flags: MessageFlags.Ephemeral });
+        return false;
+    }
+
+    const startEmbed = new EmbedBuilder()
+        .setTitle(t(locale, "dungeon.team.title"))
+        .setDescription(t(locale, "dungeon.team.started", { size: String(startedParty.members.length) }))
+        .setColor(0x2ecc71);
+    await btnInteraction.update({ embeds: [startEmbed], components: [] });
+    return true;
+}
+
 async function runTeamLobby(
     interaction: ChatInputCommandInteraction,
     locale: SupportedLocale,
@@ -916,55 +1072,27 @@ async function runTeamLobby(
     let started = false;
 
     try {
-        const collector = msg.createMessageComponentCollector({ time: 120_000 });
+        const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 120_000 });
 
         await new Promise<void>((resolve) => {
             collector.on("collect", async (btnInteraction) => {
-                if (btnInteraction.customId === "team_dungeon_join") {
-                    const joinResult = await TeamDungeonService.joinParty(party.partyId, btnInteraction.user.id);
-
-                    if (!joinResult.success) {
-                        await btnInteraction.reply({
-                            content: resolveJoinError(locale, joinResult.reason),
-                            flags: MessageFlags.Ephemeral,
-                        });
+                try {
+                    if (btnInteraction.customId === "team_dungeon_join") {
+                        await handleLobbyJoin(btnInteraction, locale, party.partyId);
                         return;
                     }
+                    if (btnInteraction.customId !== "team_dungeon_start") return;
 
-                    const updatedParty = await TeamDungeonService.getParty(party.partyId);
-                    if (updatedParty) {
-                        await btnInteraction.update({
-                            embeds: [buildLobbyEmbed(locale, updatedParty)],
-                            components: [buildLobbyRow(locale, updatedParty.members.length)],
-                        });
+                    if (await handleLobbyStart(btnInteraction, locale, party)) {
+                        started = true;
+                        collector.stop("started");
                     }
-                    return;
+                } catch (error) {
+                    logger.error(
+                        `[dungeon:team] lobby click failed: ${error instanceof Error ? error.message : "Unknown error"}`
+                    );
+                    await replyCollectorError(btnInteraction, locale);
                 }
-
-                if (btnInteraction.customId !== "team_dungeon_start") return;
-
-                const currentParty = await TeamDungeonService.getParty(party.partyId);
-                if (btnInteraction.user.id !== party.leaderId || !currentParty || currentParty.members.length < 2) {
-                    await btnInteraction.reply({
-                        content: t(locale, "dungeon.team.need_more"),
-                        flags: MessageFlags.Ephemeral,
-                    });
-                    return;
-                }
-
-                const startedParty = await TeamDungeonService.startRun(party.partyId);
-                if (!startedParty) {
-                    await btnInteraction.reply({ content: t(locale, "common.error"), flags: MessageFlags.Ephemeral });
-                    return;
-                }
-
-                started = true;
-                const startEmbed = new EmbedBuilder()
-                    .setTitle(t(locale, "dungeon.team.title"))
-                    .setDescription(t(locale, "dungeon.team.started", { size: String(startedParty.members.length) }))
-                    .setColor(0x2ecc71);
-                await btnInteraction.update({ embeds: [startEmbed], components: [] });
-                collector.stop("started");
             });
 
             collector.on("end", () => resolve());
@@ -994,6 +1122,7 @@ async function handleTeamMonsterEncounter(
         if (!afterCombat) return "wiped";
 
         const isBoss = afterCombat.monster?.isBoss ?? false;
+        const monsterName = afterCombat.monster?.name ?? t(locale, "dungeon.team.monster_label");
         const rewards = await TeamDungeonService.distributeRewards(afterCombat, isBoss ? "boss" : "monster");
         const { checkpointReached } = await TeamDungeonService.advanceFloor(afterCombat);
         afterCombat.monster = null;
@@ -1020,10 +1149,9 @@ async function handleTeamMonsterEncounter(
                 : []),
         ];
 
-        const monsterLabel = isBoss ? "Boss" : "Monster";
         const rewardEmbed = new EmbedBuilder()
             .setTitle(
-                `${t(locale, "dungeon.team.title")} — ${t(locale, "dungeon.combat.win", { monster: monsterLabel })}`
+                `${t(locale, "dungeon.team.title")} — ${t(locale, "dungeon.combat.win", { monster: monsterName })}`
             )
             .setDescription(rewardLines.join("\n"))
             .setColor(0x2ecc71);
@@ -1196,68 +1324,148 @@ async function runTeamEncounterLoop(
 
 // --- Team dungeon: main handler ---
 
-async function handleTeam(interaction: ChatInputCommandInteraction, locale: SupportedLocale): Promise<void> {
-    await interaction.deferReply();
-    const userId = interaction.user.id;
-
+/** Returns an error embed when the leader cannot open a team lobby right now, otherwise null. */
+async function checkTeamBlockers(userId: string, locale: SupportedLocale): Promise<EmbedBuilder | null> {
     const char = await CharacterService.getCharacter(userId);
-    if (!char) {
-        const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.require_character")).setColor(0xed4245);
-        return void Reply.embedEdit(interaction, embed);
-    }
+    if (!char) return new EmbedBuilder().setDescription(t(locale, "dungeon.require_character")).setColor(0xed4245);
 
-    const cdKey = `dungeon_cd:${userId}`;
-    const remaining = await redis.ttlKey(cdKey);
+    const remaining = await redis.ttlKey(`dungeon_cd:${userId}`);
     if (remaining > 0) {
-        const embed = new EmbedBuilder()
+        return new EmbedBuilder()
             .setDescription(`${t(locale, "dungeon.team.cooldown")} (${formatCooldown(remaining)})`)
             .setColor(0xed4245);
-        return void Reply.embedEdit(interaction, embed);
     }
 
     if (await TeamDungeonService.isInParty(userId)) {
-        const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.team.in_party")).setColor(0xed4245);
-        return void Reply.embedEdit(interaction, embed);
+        return new EmbedBuilder().setDescription(t(locale, "dungeon.team.in_party")).setColor(0xed4245);
     }
+    return null;
+}
 
-    const party = await TeamDungeonService.createParty(userId, interaction.channelId, locale);
-    const started = await runTeamLobby(interaction, locale, party);
-
-    if (!started) {
-        const timeoutEmbed = new EmbedBuilder()
-            .setDescription(t(locale, "dungeon.team.lobby_timeout"))
-            .setColor(0x95a5a6);
-        await interaction.editReply({ embeds: [timeoutEmbed], components: [] });
-        await TeamDungeonService.cleanupParty(party);
-        return;
-    }
-
-    await new Promise((r) => setTimeout(r, 1500));
-
-    await runTeamEncounterLoop(interaction, locale, party.partyId, interaction.guildId ?? "");
-
-    const finalParty = await TeamDungeonService.getParty(party.partyId);
-    if (finalParty) {
-        const resultEmbed = new EmbedBuilder()
-            .setTitle(t(locale, "dungeon.team.title"))
-            .setDescription(t(locale, "dungeon.team.result", { floor: String(finalParty.floor) }))
-            .setColor(0x2ecc71);
-        await interaction.editReply({ embeds: [resultEmbed], components: [] });
-
-        try {
+/**
+ * Always runs after a team lobby, whatever happened: applies run cooldowns (only when the run
+ * actually started) and releases every member's active-party key so nobody stays locked out.
+ */
+async function finalizeTeamRun(lobbyParty: TeamPartyState, started: boolean): Promise<void> {
+    const finalParty = (await TeamDungeonService.getParty(lobbyParty.partyId).catch(() => null)) ?? lobbyParty;
+    try {
+        if (started) {
             await Promise.allSettled(
                 finalParty.members.map(async (member) => {
                     const memberTierConfig = await PremiumService.getConfig(member.userId);
                     await redis.setJson(`dungeon_cd:${member.userId}`, 1, memberTierConfig.dungeonCooldownMs / 1000);
                 })
             );
-        } finally {
-            await TeamDungeonService.cleanupParty(finalParty);
         }
+    } finally {
+        await TeamDungeonService.cleanupParty(finalParty);
+    }
+}
+
+async function runStartedTeam(
+    interaction: ChatInputCommandInteraction,
+    locale: SupportedLocale,
+    partyId: string
+): Promise<void> {
+    await new Promise((r) => setTimeout(r, 1500));
+
+    await runTeamEncounterLoop(interaction, locale, partyId, interaction.guildId ?? "");
+
+    const finalParty = await TeamDungeonService.getParty(partyId);
+    if (finalParty) {
+        const resultEmbed = new EmbedBuilder()
+            .setTitle(t(locale, "dungeon.team.title"))
+            .setDescription(t(locale, "dungeon.team.result", { floor: String(finalParty.floor) }))
+            .setColor(0x2ecc71);
+        await interaction.editReply({ embeds: [resultEmbed], components: [] });
+    }
+}
+
+async function handleTeam(interaction: ChatInputCommandInteraction, locale: SupportedLocale): Promise<void> {
+    await interaction.deferReply();
+    const userId = interaction.user.id;
+
+    const blocker = await checkTeamBlockers(userId, locale);
+    if (blocker) return void (await Reply.embedEdit(interaction, blocker));
+
+    const party = await TeamDungeonService.createParty(userId, interaction.channelId, locale);
+    if (!party) {
+        const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.team.in_party")).setColor(0xed4245);
+        return void (await Reply.embedEdit(interaction, embed));
+    }
+
+    let started = false;
+    try {
+        started = await runTeamLobby(interaction, locale, party);
+        if (!started) {
+            const timeoutEmbed = new EmbedBuilder()
+                .setDescription(t(locale, "dungeon.team.lobby_timeout"))
+                .setColor(0x95a5a6);
+            await interaction.editReply({ embeds: [timeoutEmbed], components: [] });
+            return;
+        }
+        await runStartedTeam(interaction, locale, party.partyId);
+    } finally {
+        await finalizeTeamRun(party, started);
     }
 }
 
 // --- Solo dungeon handler ---
+
+/** Returns an error embed when the user cannot start a solo run right now, otherwise null. */
+async function checkSoloBlockers(
+    userId: string,
+    locale: SupportedLocale
+): Promise<{ embed: EmbedBuilder; premiumHint: boolean } | null> {
+    const tierConfig = await PremiumService.getConfig(userId);
+
+    // Check cooldown (global, not per-guild)
+    const remaining = await redis.ttlKey(`dungeon_cd:${userId}`);
+    if (remaining > 0) {
+        let description = t(locale, "dungeon.cooldown", { time: formatCooldown(remaining) });
+        const isFreeTier = tierConfig.dungeonCooldownMs === TIER_CONFIG.free.dungeonCooldownMs;
+        if (isFreeTier) {
+            const reduced = formatCooldown(TIER_CONFIG.star.dungeonCooldownMs / 1000);
+            description += `\n${t(locale, "premium.cooldown_hint", { reduced })}`;
+        }
+        return { embed: new EmbedBuilder().setDescription(description).setColor(0xed4245), premiumHint: isFreeTier };
+    }
+
+    if (await redis.getJson(`dungeon_run:${userId}`)) {
+        const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.run.in_progress")).setColor(0xed4245);
+        return { embed, premiumHint: false };
+    }
+
+    if (await redis.getJson(`dungeon_combat:${userId}`)) {
+        const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.in_combat")).setColor(0xed4245);
+        return { embed, premiumHint: false };
+    }
+
+    return null;
+}
+
+async function startSoloRun(interaction: ChatInputCommandInteraction, locale: SupportedLocale): Promise<void> {
+    const userId = interaction.user.id;
+    const runState = await DungeonService.startRun(userId, locale);
+    runState.encountersLeft -= 1;
+
+    // Process first encounter
+    const { embed, rows, runEnded, pending } = await processEncounter(runState);
+
+    // Save run state — messageId anchors button ownership for the rest of the run
+    const reply = await interaction.editReply({ embeds: [embed], components: runEnded ? [] : rows });
+    runState.messageId = reply.id;
+
+    if (runEnded) {
+        const tierConfig = await PremiumService.getConfig(userId);
+        await redis.setJson(`dungeon_cd:${userId}`, 1, tierConfig.dungeonCooldownMs / 1000);
+        await QuestService.trackProgress(userId, interaction.guildId ?? "", "dungeon").catch(() => {});
+        return;
+    }
+
+    await redis.setJson(`dungeon_run:${userId}`, runState, RUN_TTL);
+    schedulePendingTimeout(interaction, userId, locale, pending);
+}
 
 async function handleSolo(interaction: ChatInputCommandInteraction, locale: SupportedLocale): Promise<void> {
     const userId = interaction.user.id;
@@ -1266,71 +1474,30 @@ async function handleSolo(interaction: ChatInputCommandInteraction, locale: Supp
     const char = await CharacterService.getCharacter(userId);
     if (!char) {
         const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.require_character")).setColor(0xed4245);
-        return void Reply.embedEdit(interaction, embed);
+        return void (await Reply.embedEdit(interaction, embed));
     }
 
-    const tierConfig = await PremiumService.getConfig(userId);
+    // Serialize concurrent starts: the run key is only written after the first encounter resolves,
+    // so two simultaneous /dungeon solo calls could otherwise both pass the "run in progress" check.
+    const startLockKey = `dungeon_start_lock:${userId}`;
+    if (!(await redis.setKeyNX(startLockKey, "1", SOLO_START_LOCK_TTL))) {
+        const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.run.in_progress")).setColor(0xed4245);
+        return void (await Reply.embedEdit(interaction, embed));
+    }
 
-    // Check cooldown (global, not per-guild)
-    const cdKey = `dungeon_cd:${userId}`;
-    const remaining = await redis.ttlKey(cdKey);
-    if (remaining > 0) {
-        let description = t(locale, "dungeon.cooldown", { time: formatCooldown(remaining) });
-        const isFreeTier = tierConfig.dungeonCooldownMs === TIER_CONFIG.free.dungeonCooldownMs;
-        if (isFreeTier) {
-            const reduced = formatCooldown(TIER_CONFIG.star.dungeonCooldownMs / 1000);
-            description += `\n${t(locale, "premium.cooldown_hint", { reduced })}`;
-        }
-        const embed = new EmbedBuilder().setDescription(description).setColor(0xed4245);
-        if (isFreeTier) {
+    try {
+        const blocker = await checkSoloBlockers(userId, locale);
+        if (blocker?.premiumHint) {
             const row = new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(
                 buildPremiumButton(locale)
             );
-            return void Reply.embedEditComponents(interaction, embed, [row]);
+            return void (await Reply.embedEditComponents(interaction, blocker.embed, [row]));
         }
-        return void Reply.embedEdit(interaction, embed);
-    }
+        if (blocker) return void (await Reply.embedEdit(interaction, blocker.embed));
 
-    // Check existing run
-    const runKey = `dungeon_run:${userId}`;
-    const existingRun = await redis.getJson(runKey);
-    if (existingRun) {
-        const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.run.in_progress")).setColor(0xed4245);
-        return void Reply.embedEdit(interaction, embed);
-    }
-
-    // Check existing combat state
-    const combatKey = `dungeon_combat:${userId}`;
-    const existingCombat = await redis.getJson(combatKey);
-    if (existingCombat) {
-        const embed = new EmbedBuilder().setDescription(t(locale, "dungeon.in_combat")).setColor(0xed4245);
-        return void Reply.embedEdit(interaction, embed);
-    }
-
-    // Start run
-    const runState = await DungeonService.startRun(userId, locale);
-    runState.encountersLeft -= 1;
-
-    // Process first encounter
-    const { embed, rows, runEnded } = await processEncounter(runState);
-
-    // Save run state
-    const reply = await interaction.editReply({ embeds: [embed], components: runEnded ? [] : rows });
-    runState.messageId = reply.id;
-
-    if (runEnded) {
-        await redis.setJson(cdKey, 1, tierConfig.dungeonCooldownMs / 1000);
-        await QuestService.trackProgress(userId, interaction.guildId ?? "", "dungeon").catch(() => {});
-    } else {
-        await redis.setJson(runKey, runState, RUN_TTL);
-        // Schedule timeouts for combat/merchant encounters
-        const combatState = await redis.getJson<RpgCombatState>(`dungeon_combat:${userId}`);
-        const merchantState = await redis.getJson<MerchantState>(`dungeon_merchant:${userId}`);
-        if (combatState) {
-            scheduleCombatTimeout(interaction, userId, locale, combatState.encounterId);
-        } else if (merchantState) {
-            scheduleMerchantTimeout(interaction, userId, locale, merchantState.encounterId);
-        }
+        await startSoloRun(interaction, locale);
+    } finally {
+        await redis.deleteKey(startLockKey);
     }
 }
 

@@ -8,7 +8,14 @@ import { BUTTON_ID } from "../util/config/button";
 import type { SupportedLocale } from "../util/i18n/index";
 import { resolveLocale } from "../util/i18n/locale";
 import { t } from "../util/i18n/t";
-import { buildContinueLeaveRow, cancelMerchantTimeout, RUN_TTL, COMBAT_LOCK_TTL } from "../commands/slash/dungeon";
+import {
+    buildContinueLeaveRow,
+    cancelMerchantTimeout,
+    isForeignRunMessage,
+    replyNotYourRun,
+    RUN_TTL,
+    COMBAT_LOCK_TTL,
+} from "../commands/slash/dungeon";
 
 export default {
     id: BUTTON_ID.DUNGEON_HEAL,
@@ -17,6 +24,11 @@ export default {
         const lockKey = `dungeon_lock:${userId}`;
         const merchantKey = `dungeon_merchant:${userId}`;
         const runKey = `dungeon_run:${userId}`;
+
+        if (isForeignRunMessage(interaction)) {
+            await replyNotYourRun(interaction);
+            return;
+        }
 
         const locked = await redis.setKeyNX(lockKey, "1", COMBAT_LOCK_TTL);
         if (!locked) {
@@ -35,18 +47,14 @@ export default {
                 return;
             }
 
-            if (merchantState.userId !== userId) {
-                const foreignLocale = await resolveLocale(interaction).catch((): SupportedLocale => "en");
-                await interaction.reply({
-                    content: t(foreignLocale, "common.no_permission"),
-                    flags: MessageFlags.Ephemeral,
-                });
+            const runState = await redis.getJson<DungeonRunState>(runKey);
+            if (merchantState.userId !== userId || isForeignRunMessage(interaction, runState)) {
+                await replyNotYourRun(interaction);
                 return;
             }
 
             const locale = merchantState.locale as SupportedLocale;
 
-            const runState = await redis.getJson<DungeonRunState>(runKey);
             if (!runState) {
                 await interaction.reply({
                     content: t(locale, "dungeon.run.timeout"),
