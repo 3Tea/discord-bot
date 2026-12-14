@@ -240,18 +240,18 @@ const inviteUrl =
 
 <script>
   const navbar = document.querySelector(".navbar");
-  const toggle = document.querySelector(".navbar-toggle");
-  const menu = document.querySelector(".navbar-menu");
-  let previousFocus = null;
+  const toggle = document.querySelector<HTMLElement>(".navbar-toggle");
+  const menu = document.querySelector<HTMLElement>(".navbar-menu");
+  let previousFocus: HTMLElement | null = null;
 
-  function getFocusableElements() {
+  function getFocusableElements(): HTMLElement[] {
     if (!menu) return [];
     return Array.from(
-      menu.querySelectorAll('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+      menu.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'),
     );
   }
 
-  function setMenuOpen(isOpen) {
+  function setMenuOpen(isOpen: boolean): void {
     if (!toggle || !menu) return;
     menu.classList.toggle("open", isOpen);
     toggle.setAttribute("aria-expanded", String(isOpen));

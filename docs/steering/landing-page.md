@@ -1,10 +1,10 @@
 # Landing Page
 
-> Steering doc for AI assistants and contributors. Covers the static landing site — Astro 6, i18n, content collections, design system, and deployment.
+> Steering doc for AI assistants and contributors. Covers the static landing site — Astro 7, i18n, content collections, design system, and deployment.
 
 ## Overview
 
-Static marketing site for the 3AT Discord bot. Built with Astro 6 (static output), TypeScript strict, LightningCSS. Two languages (English, Vietnamese). Zero client-side JS by default — only opt-in scripts for scroll reveal, counter animation, and mobile nav toggle. Generates ~90 static HTML pages. Hosted on GitHub Pages via `deploy-landing.yml`.
+Static marketing site for the 3AT Discord bot. Built with Astro 7 (static output), TypeScript strict, LightningCSS. Two languages (English, Vietnamese). Zero client-side JS by default — only opt-in scripts for scroll reveal, counter animation, and mobile nav toggle. Generates ~90 static HTML pages. Hosted on GitHub Pages via `deploy-landing.yml`.
 
 Source lives in `/landing/` at the repo root — fully independent from the bot codebase.
 
@@ -12,7 +12,7 @@ Source lives in `/landing/` at the repo root — fully independent from the bot 
 
 | Layer | Technology | Notes |
 |-------|-----------|-------|
-| Framework | Astro 6 (`^6.1.3`) | Static output, no SSR |
+| Framework | Astro 7 (`^7.5.1`) | Static output, no SSR |
 | CSS processing | LightningCSS (`^1.32.0`) | Configured via `vite.css.transformer` in `astro.config.mjs` |
 | Type checking | `@astrojs/check` + TypeScript 5.9 | Strict mode |
 | Fonts | Google Fonts (Outfit + Source Sans 3) | Loaded via `<link>` in `BaseLayout.astro` |

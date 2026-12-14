@@ -2,7 +2,7 @@
 
 ## Overview
 
-Static landing site for the 3AT Discord bot. Built with Astro 6, TypeScript strict, LightningCSS. Generates ~115 static pages.
+Static landing site for the 3AT Discord bot. Built with Astro 7, TypeScript strict, LightningCSS. Generates ~115 static pages.
 
 ## Quick Reference
 
