@@ -6,6 +6,37 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [5.11.0] - 2026-12-14
+
+### Fixed
+
+- **Economy exploits** — rewards can no longer be paid twice by firing commands concurrently: `/quest claim`, quest completion coins, level-up rewards, `/work`, `/fish`, `/mine`, `/gamble` and `/rob` cooldowns, guild quest / branch reward claims, crafting and class advancement (gold + materials taken in one guarded update; nothing lost if one is short). Achievement stars are now paid once per user, not once per server. `/rob` serialises robs of the same target.
+- **First `/pray` or `/curse`** of a brand-new user no longer reports a cooldown.
+- **`/economy admin reverse`** works again and can't reverse the same transaction twice. Negative `add-coin`/`add-gem` can't push a balance below 0. Failed reset/rollback/bulk operations show a real error (and the snapshot ID) instead of "timed out".
+- **Dungeon** — idle combat/merchant timeouts fire again (runs were stuck for 15 min); clicking someone else's dungeon buttons no longer drives your own run on their message; double-clicks on Continue/Buff/Exchange are ignored.
+- **Team dungeon & PvP** — concurrent joins no longer drop members; errors mid-run/mid-match always clean up, so players aren't locked out for 10–30 min.
+- **Voice rename** respects Discord's 2-renames-per-10-min limit (310s cooldown, queued renames apply automatically).
+- **Button errors** are shown privately instead of overwriting public messages (e.g. a confession); expired buttons answer instead of "This interaction failed".
+- **`/settings notifications toggle`** no longer errors. `/guild ranking` server mode, `/economy bulk` and `/trans` with long input no longer hang or fail.
+
+### Security
+
+- Bot output can no longer ping `@everyone`/`@here` or roles via user text (e.g. voice channel names).
+- `/confession submit` content is no longer stored next to the author in command logs or the audit channel.
+- Confession replies now respect confession bans and the keyword filter; reply fees are refunded if posting fails.
+- Manga pages only accept http(s) URLs from the upstream API.
+- `/economy`, `/guild-admin` and `/xp channel-blacklist` re-check permissions on the bot side.
+- Blocklisted users can't join team dungeons or accept PvP challenges.
+- Dependencies updated (discord.js 14.28, mongoose 9.13, axios 1.22, …): production `npm audit` is clean (was 4 critical / 6 high). Landing site upgraded to Astro 7.
+
+### Changed
+
+- `GuildMembers` intent is opt-in via `ENABLE_GUILD_MEMBERS_INTENT=true` (enable "Server Members Intent" in the Developer Portal first). Without it, welcome/goodbye/boost notifications stay off and `/settings` says why; `/economy bulk` targets users with an economy record.
+- Slash commands are re-deployed only when they change (`FORCE_DEPLOY_COMMANDS=true` to force).
+- The bot waits for MongoDB before logging in, exits on startup failure (pm2 restarts it), logs unhandled errors and shuts down within 10s.
+- Redis reconnects automatically after an outage instead of falling back to memory until restart.
+- ~240 untranslated strings per language translated (moderation, confession, work, fish, gamble, rob, gift, reward settings) plus remaining hardcoded labels (dungeon skills, team turns, leaderboards, rank cards, confession embeds).
+- CI checks every pull request (typecheck, ESLint 10, Prettier, locale validation, build).
 
 ## [5.10.0] - 2026-04-22
 
