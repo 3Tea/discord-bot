@@ -60,7 +60,7 @@ export function buildRankEmbed(
             : t(locale, "rank.no_rank");
 
         return new EmbedBuilder()
-            .setTitle(`📊 ${username} — Level 0`)
+            .setTitle(`📊 ${username} — ${t(locale, "profile.level", { level: 0 })}`)
             .setDescription(
                 [
                     globalLine,
@@ -82,7 +82,7 @@ export function buildRankEmbed(
     const progress = progressToNextLevel(member.xp);
 
     return new EmbedBuilder()
-        .setTitle(`📊 ${username} — Level ${progress.level}`)
+        .setTitle(`📊 ${username} — ${t(locale, "profile.level", { level: progress.level })}`)
         .setDescription(
             [
                 `${t(locale, "rank.server_line", { rank, globalRank: globalRank || "—" })}`,
@@ -124,7 +124,7 @@ export function buildLeaderboardEmbed(
         const rank = offset + i;
         const medal = rank < 3 ? MEDALS[rank] : "";
         const prefix = `#${rank + 1}  ${medal}`;
-        return `${prefix} <@${m.userId}> — Level ${m.level} (${m.xp.toLocaleString()} XP)`;
+        return `${prefix} <@${m.userId}> — ${t(locale, "profile.level", { level: m.level })} (${m.xp.toLocaleString()} XP)`;
     });
 
     return new EmbedBuilder()
@@ -170,14 +170,16 @@ export function buildGlobalLeaderboardEmbed(
         const prefix = `#${rank + 1}  ${medal}`;
         const level = levelFromXP(u.totalPoint);
         const displayName = usernames.has(u.userID) ? `@${usernames.get(u.userID)}` : `<@${u.userID}>`;
-        return `${prefix} ${displayName} — Level ${level} (${u.totalPoint.toLocaleString()} XP)`;
+        return `${prefix} ${displayName} — ${t(locale, "profile.level", { level })} (${u.totalPoint.toLocaleString()} XP)`;
     });
 
     return new EmbedBuilder()
         .setTitle(`🌐 ${t(locale, "leaderboard.global_title")}`)
         .setDescription(lines.join("\n"))
         .setColor(0xf0b132)
-        .setFooter({ text: `Global · ${t(locale, "leaderboard.page_footer", { page, totalPages })}` })
+        .setFooter({
+            text: `${t(locale, "leaderboard.footer_global")} · ${t(locale, "leaderboard.page_footer", { page, totalPages })}`,
+        })
         .setTimestamp();
 }
 
@@ -236,7 +238,9 @@ export async function buildPeriodLeaderboardEmbed(
         return `${prefix} ${display} — ${e.xp.toLocaleString()} XP`;
     });
 
-    const footerLabel = isGlobal ? "Global" : (interaction.guild?.name ?? "Server");
+    const footerLabel = isGlobal
+        ? t(locale, "leaderboard.footer_global")
+        : (interaction.guild?.name ?? t(locale, "leaderboard.footer_server"));
 
     return new EmbedBuilder()
         .setTitle(title)
@@ -279,7 +283,7 @@ export function buildServerRankEmbed(
     );
 
     return new EmbedBuilder()
-        .setTitle(`🏆 ${guildName} — Level ${level}`)
+        .setTitle(`🏆 ${guildName} — ${t(locale, "server_rank.level", { level })}`)
         .setDescription(lines.join("\n"))
         .setColor(0xf0b132)
         .setTimestamp();
@@ -304,7 +308,7 @@ export function buildServerLeaderboardEmbed(
         const rank = offset + i;
         const medal = rank < 3 ? MEDALS[rank] : "";
         const prefix = `#${rank + 1}  ${medal}`;
-        const name = serverNames.get(s.guildId) ?? "Unknown Server";
+        const name = serverNames.get(s.guildId) ?? t(locale, "leaderboard.unknown_server");
         return `${prefix} ${name} — ${s.totalXP.toLocaleString()} XP (👥 ${s.activeMembers})`;
     });
 
@@ -336,7 +340,7 @@ export function buildServerPeriodLeaderboardEmbed(
         const rank = offset + i;
         const medal = rank < 3 ? MEDALS[rank] : "";
         const prefix = `#${rank + 1}  ${medal}`;
-        const name = serverNames.get(s.guildId) ?? "Unknown Server";
+        const name = serverNames.get(s.guildId) ?? t(locale, "leaderboard.unknown_server");
         return `${prefix} ${name} — ${s.xp.toLocaleString()} XP (👥 ${s.activeMembers})`;
     });
 
