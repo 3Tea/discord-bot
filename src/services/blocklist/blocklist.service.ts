@@ -86,6 +86,10 @@ async function markGuildLeft(guildId: string): Promise<void> {
     await BlocklistEntryModel.findOneAndUpdate({ type: "guild", targetId: guildId }, { $set: { leftAt: new Date() } });
 }
 
+/**
+ * Global user blocklist lookup (Redis-cached 1h, negative-cached). Returns `{ blocked, reason }`.
+ * For a plain boolean in collector filters use `isUserBlockedQuick` from util/blocklist/enforce.
+ */
 async function isUserBlocked(userId: string): Promise<{ blocked: boolean; reason?: string }> {
     const cached = await redis.getJson<CacheHit>(userKey(userId));
     if (cached === "none") return { blocked: false };

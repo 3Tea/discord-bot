@@ -27,6 +27,34 @@ function serializeOptions(data: readonly CommandInteractionOption[]): Record<str
     return result;
 }
 
+/**
+ * Subcommands whose option values are anonymous by design and must never be
+ * persisted (CommandLog) or replayed to the dev audit channels. Keyed by
+ * command name → set of subcommand names. Admin subcommands of the same
+ * command (setup, ban, filter-*) stay fully logged for moderation audit.
+ */
+const ANONYMOUS_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
+    confession: new Set(["submit"]),
+};
+
+const REDACTED_VALUE = "[redacted]";
+
+function isAnonymousInvocation(interaction: ChatInputCommandInteraction): boolean {
+    const subcommands = ANONYMOUS_SUBCOMMANDS[interaction.commandName];
+    if (!subcommands) return false;
+    const sub = interaction.options.getSubcommand(false);
+    return sub !== null && subcommands.has(sub);
+}
+
+/** Keep the structural keys (_group/_subcommand) and replace every option value. */
+function redactOptions(options: Record<string, unknown>): Record<string, unknown> {
+    const result: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(options)) {
+        result[key] = key === "_group" || key === "_subcommand" ? value : REDACTED_VALUE;
+    }
+    return result;
+}
+
 export default {
     name: Events.InteractionCreate,
     once: false,
@@ -72,6 +100,8 @@ export default {
         }
 
         const latencyMs = Date.now() - startTime;
+        const anonymous = isAnonymousInvocation(interaction);
+        const serialized = serializeOptions(interaction.options.data);
 
         const entry = {
             commandName: interaction.commandName,
@@ -79,14 +109,16 @@ export default {
             username: interaction.user.username,
             guildId: interaction.guildId ?? "DM",
             channelId: interaction.channelId,
-            options: serializeOptions(interaction.options.data),
+            options: anonymous ? redactOptions(serialized) : serialized,
             success,
             errorMessage,
             latencyMs,
         };
 
         CommandLogService.pushLog(entry);
+        // Always drain the capture so it doesn't linger; never replay anonymous replies
+        // (they can echo the confession content/number next to the author's identity).
         const captured = BotOutputAudit.takeInteractionCapture(interaction.id);
-        AuditService.onCommandExecuted(entry, captured);
+        AuditService.onCommandExecuted(entry, anonymous ? undefined : captured);
     },
 };

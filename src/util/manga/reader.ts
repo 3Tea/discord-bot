@@ -14,6 +14,7 @@ import log from "../../util/log/logger.mixed";
 import { acquireMangaLock, releaseMangaLock } from "./lock";
 import { clearMangaCache, getMangaCache } from "./cache";
 import { refundCharge } from "./handler";
+import { isSafePageUrl } from "./pageUrl";
 
 async function replyEphemeral(interaction: ButtonInteraction, content: string): Promise<void> {
     await interaction.reply({ content, flags: MessageFlags.Ephemeral });
@@ -92,6 +93,8 @@ export async function mangaRead(interaction: ButtonInteraction): Promise<void> {
 
         const total = cacheEntry.images.length;
         for (const [index, image] of cacheEntry.images.entries()) {
+            // Defense in depth: never hand a non-http(s) string to discord.js (it would read a local file).
+            if (!isSafePageUrl(image)) continue;
             const safeTimestamp = new Date().toISOString().replace(/[:/]/g, "-");
             await thread.send({
                 content: t(locale, "manga.reader.page", { current: index + 1, total }),

@@ -48,7 +48,7 @@ import PremiumService from "../../services/premium/premium.service";
 import { logger } from "../../util/log/logger.mixed";
 import QuestService from "../../services/quest/quest.service";
 import { descriptionLocales } from "../../util/i18n/commandLocales";
-import { resolveLocale } from "../../util/i18n/locale";
+import { resolveGuildLocale, resolveLocale } from "../../util/i18n/locale";
 import { t } from "../../util/i18n/t";
 import { buildPremiumButton } from "../../util/premium/upgradeButton";
 
@@ -843,6 +843,7 @@ async function executeSubmit(
         authorId,
         isVip,
         tag,
+        locale: await resolveGuildLocale(guildId),
     });
     const files = await buildConfessionAttachmentFiles(image, confessionAudio);
     const row = buildConfessionReviewComponents(mongoId, {

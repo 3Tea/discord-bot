@@ -27,6 +27,7 @@ import type { MangaSource } from "./sources";
 import { buildPremiumButton } from "../premium/upgradeButton";
 import { checkMangaLock } from "./lock";
 import { setMangaCache } from "./cache";
+import { sanitizePageUrls } from "./pageUrl";
 
 const BUTTON_REMOVE_DELAY = 20_000; // 20 seconds
 const STAR_COST = 1;
@@ -210,11 +211,23 @@ export function mangaCommand(source: MangaSource) {
                     throw new Error("Upstream response contained no images");
                 }
 
+                // Untrusted upstream data: only absolute http(s) URLs may become attachments.
+                const pages = sanitizePageUrls(result.image);
+                if (pages.length === 0) {
+                    throw new Error("Upstream response contained no valid image URLs");
+                }
+                if (pages.length !== result.image.length) {
+                    log(
+                        `[manga:${source.name}] dropped ${result.image.length - pages.length} invalid page URL(s) for ${result.id}`,
+                        "warn"
+                    );
+                }
+
                 const embed = new EmbedBuilder()
                     .setColor("Random")
                     .setTitle(result.title)
                     .setURL(`${source.urlBase}${result.id}`)
-                    .setImage(result.image[0])
+                    .setImage(pages[0])
                     .addFields(source.fields(result))
                     .setDescription(`${result.id}`)
                     .setTimestamp()
@@ -226,7 +239,7 @@ export function mangaCommand(source: MangaSource) {
                         ownerId: interaction.user.id,
                         charged,
                         sourceName: source.name,
-                        images: result.image,
+                        images: pages,
                     });
                 }
 

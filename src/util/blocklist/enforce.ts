@@ -48,3 +48,28 @@ export async function enforceBlocklist(interaction: Interaction): Promise<boolea
     await replyBlocked(interaction, "blocklist.user_blocked", reason ?? "—");
     return true;
 }
+
+/**
+ * Boolean blocklist check for message-component collectors.
+ *
+ * The global interaction dispatchers call {@link enforceBlocklist} for every component, but
+ * after the first ephemeral notice (one per 10 min) they stay silent and do NOT stop
+ * collectors registered on the message (team-dungeon join, PvP accept, gamble replay, …)
+ * from receiving the click. Use this inside a collector `filter` (async filters are
+ * supported) or right before acting on a collected interaction:
+ *
+ * ```ts
+ * filter: async (i) => !(await isUserBlockedQuick(i.user.id)) && ...
+ * ```
+ *
+ * Redis-cached (1h, negative-cached) via BlocklistService.isUserBlocked. Fails open on
+ * lookup errors so a Mongo/Redis hiccup never breaks gameplay.
+ */
+export async function isUserBlockedQuick(userId: string): Promise<boolean> {
+    try {
+        const { blocked } = await BlocklistService.isUserBlocked(userId);
+        return blocked;
+    } catch {
+        return false;
+    }
+}
